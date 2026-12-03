@@ -45,7 +45,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - run: npm ci
+      - run: npm install --no-audit --no-fund
 
       - name: Build Tauri macOS bundle (.dmg & .app)
         run: npm run tauri -- build --target ${{ matrix.target }} --config src-tauri/tauri.macos.conf.json
@@ -84,7 +84,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - run: npm ci
+      - run: npm install --no-audit --no-fund
 
       - name: Build Tauri Windows binary
         run: npm run tauri -- build
