@@ -37,7 +37,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +44,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - run: npm install --no-audit --no-fund
+      - name: Install frontend dependencies
+        shell: bash
+        run: |
+          rm -f package-lock.json
+          npm install --no-audit --no-fund
 
       - name: Build Tauri macOS bundle (.dmg & .app)
         run: npm run tauri -- build --target ${{ matrix.target }} --config src-tauri/tauri.macos.conf.json
@@ -78,13 +81,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - run: npm install --no-audit --no-fund
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue package-lock.json
+          npm install --no-audit --no-fund
 
       - name: Build Tauri Windows binary
         run: npm run tauri -- build
