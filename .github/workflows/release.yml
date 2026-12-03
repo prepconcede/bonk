@@ -14,7 +14,7 @@ jobs:
     name: Core DSP Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p rhythm-core
@@ -32,11 +32,11 @@ jobs:
           - arch: intel
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -48,7 +48,7 @@ jobs:
       - run: npm ci
 
       - name: Build Tauri macOS bundle (.dmg & .app)
-        run: npx tauri build --target ${{ matrix.target }} --config src-tauri/tauri.macos.conf.json
+        run: npm run tauri -- build --target ${{ matrix.target }} --config src-tauri/tauri.macos.conf.json
 
       - name: Prepare release artifact
         shell: bash
@@ -73,11 +73,11 @@ jobs:
     needs: test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
@@ -87,7 +87,7 @@ jobs:
       - run: npm ci
 
       - name: Build Tauri Windows binary
-        run: npx tauri build
+        run: npm run tauri -- build
 
       - name: Prepare release artifact
         shell: pwsh
