@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
 
@@ -60,7 +60,7 @@ jobs:
           cp target/${{ matrix.target }}/release/bundle/dmg/*.dmg dist-release/
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Bonk-macos-${{ matrix.arch }}
           path: dist-release/*.dmg
@@ -78,7 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
 
@@ -102,7 +102,7 @@ jobs:
           Copy-Item -Force target\release\bonk.exe dist-release\Bonk-win64.exe
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Bonk-windows-x64
           path: dist-release/Bonk-win64.exe
