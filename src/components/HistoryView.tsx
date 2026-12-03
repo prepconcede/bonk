@@ -158,14 +158,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </div>
           )}
 
-          <div className="grid-2">
+          <div className={analytics.audibleStats ? "grid-2" : undefined}>
             {analytics.byBeatInBar.length > 0 && (
               <div className="card">
                 <div className="card-title" style={{ marginBottom: 4 }}>
-                  Карта долей такта
+                  По долям такта (1–2–3–4)
                 </div>
                 <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10 }}>
-                  На какой доле чаще промахи: минус (−) — спешишь, плюс (+) — оттягиваешь.
+                  На какой счёт чаще промахи: минус (−) — спешишь, плюс (+) — опаздываешь.
                 </div>
                 <table>
                   <thead>
@@ -190,80 +190,44 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               </div>
             )}
 
-            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div>
-                <div className="card-title" style={{ marginBottom: 4 }}>
-                  Дрейф темпа и игра в тишине
+            {analytics.audibleStats && (
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div>
+                  <div className="card-title" style={{ marginBottom: 4 }}>
+                    Держишь ли пульс без клика?
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                    Точность со звуком vs когда клик молчит (Gap-Click или выключенные доли).
+                  </div>
                 </div>
-                <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                  Сравнение начала блока (такты 1–2) с концом (5+): если к концу смещение уходит в
-                  минус — ты разгоняешься.
-                </div>
-              </div>
-              {analytics.barDrift ? (
                 <div className="grid-2" style={{ gap: 10 }}>
                   <div className="kpi-card">
-                    <div className="kpi-label">Начало блока (такты 1–2)</div>
+                    <div className="kpi-label">Со звуком клика</div>
                     <div
-                      className={`kpi-value ${rateClass(analytics.barDrift.earlyBars.hitRate)}`}
+                      className={`kpi-value ${rateClass(analytics.audibleStats.audible.hitRate)}`}
                       style={{ fontSize: 20 }}
                     >
-                      {analytics.barDrift.earlyBars.hitRate.toFixed(0)}%
+                      {analytics.audibleStats.audible.hitRate.toFixed(0)}%
                     </div>
-                    <div className="kpi-sub">{fmtOffset(analytics.barDrift.earlyBars.meanOffsetMs)}</div>
+                    <div className="kpi-sub">
+                      {fmtOffset(analytics.audibleStats.audible.meanOffsetMs)}
+                    </div>
                   </div>
                   <div className="kpi-card">
-                    <div className="kpi-label">Конец блока (такты 5+)</div>
+                    <div className="kpi-label">Без звука клика</div>
                     <div
-                      className={`kpi-value ${rateClass(analytics.barDrift.lateBars.hitRate)}`}
+                      className={`kpi-value ${rateClass(analytics.audibleStats.silent.hitRate)}`}
                       style={{ fontSize: 20 }}
                     >
-                      {analytics.barDrift.lateBars.hitRate.toFixed(0)}%
+                      {analytics.audibleStats.silent.hitRate.toFixed(0)}%
                     </div>
-                    <div className="kpi-sub">{fmtOffset(analytics.barDrift.lateBars.meanOffsetMs)}</div>
-                  </div>
-                </div>
-              ) : (
-                <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                  Для оценки дрейфа нужно чуть больше тактов в блоках.
-                </div>
-              )}
-
-              {analytics.audibleStats && (
-                <div>
-                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>
-                    Насколько ровно держишь пульс, когда клик замолкает (Gap-Click / выключенные
-                    доли):
-                  </div>
-                  <div className="grid-2" style={{ gap: 10 }}>
-                    <div className="kpi-card">
-                      <div className="kpi-label">Слышимый клик</div>
-                      <div
-                        className={`kpi-value ${rateClass(analytics.audibleStats.audible.hitRate)}`}
-                        style={{ fontSize: 20 }}
-                      >
-                        {analytics.audibleStats.audible.hitRate.toFixed(0)}%
-                      </div>
-                      <div className="kpi-sub">
-                        {fmtOffset(analytics.audibleStats.audible.meanOffsetMs)}
-                      </div>
-                    </div>
-                    <div className="kpi-card">
-                      <div className="kpi-label">В тишине</div>
-                      <div
-                        className={`kpi-value ${rateClass(analytics.audibleStats.silent.hitRate)}`}
-                        style={{ fontSize: 20 }}
-                      >
-                        {analytics.audibleStats.silent.hitRate.toFixed(0)}%
-                      </div>
-                      <div className="kpi-sub">
-                        {fmtOffset(analytics.audibleStats.silent.meanOffsetMs)}
-                      </div>
+                    <div className="kpi-sub">
+                      {fmtOffset(analytics.audibleStats.silent.meanOffsetMs)}
                     </div>
                   </div>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </>
       )}
