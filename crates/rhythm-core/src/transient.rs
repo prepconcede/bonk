@@ -1,0 +1,275 @@
+use rustfft::num_complex::Complex;
+use rustfft::FftPlanner;
+use std::f32::consts::PI;
+
+#[derive(Debug, Clone, Copy)]
+pub struct DetectedOnset {
+    pub time_ms: f64,
+    pub strength: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TransientDetectorConfig {
+    pub high_pass_hz: f32,
+    pub min_freq_hz: f32,
+    pub max_freq_hz: f32,
+    pub window_size: usize,
+    pub hop_size: usize,
+    pub min_ioi_ms: f64,
+    pub threshold_multiplier: f32,
+    pub noise_floor_db: f32,
+}
+
+impl Default for TransientDetectorConfig {
+    fn default() -> Self {
+        Self {
+            // 350 Hz HPF isolates guitar pick attack & mic claps while removing 8-string E1/A1 fundamental buildup
+            high_pass_hz: 350.0,
+            min_freq_hz: 400.0,
+            max_freq_hz: 8000.0,
+            window_size: 256,
+            hop_size: 64,
+            min_ioi_ms: 25.0,
+            threshold_multiplier: 1.8,
+            noise_floor_db: -48.0,
+        }
+    }
+}
+
+/// Deterministic transient/onset detector (no AI).
+/// 1. 2nd-order Butterworth High-Pass filter to isolate pick/percussive attack.
+/// 2. Short-window STFT High-Frequency-weighted Spectral Flux to robustly locate note onsets.
+/// 3. Local time-domain rising-edge refinement for sub-millisecond timing accuracy.
+pub fn detect_onsets(
+    samples: &[f32],
+    sample_rate: u32,
+    cfg: TransientDetectorConfig,
+) -> Vec<DetectedOnset> {
+    if samples.len() < cfg.window_size * 2 || sample_rate == 0 {
+        return Vec::new();
+    }
+
+    let filtered = high_pass_biquad(samples, sample_rate as f32, cfg.high_pass_hz);
+
+    // Check overall signal level against noise floor
+    let global_peak = filtered
+        .iter()
+        .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+    let noise_floor_amp = 10.0_f32.powf(cfg.noise_floor_db / 20.0);
+    if global_peak < noise_floor_amp {
+        return Vec::new();
+    }
+
+    let n = cfg.window_size;
+    let hop = cfg.hop_size;
+    let num_frames = (filtered.len() - n) / hop + 1;
+    if num_frames < 3 {
+        return Vec::new();
+    }
+
+    let hann: Vec<f32> = (0..n)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * (i as f32) / (n as f32)).cos()))
+        .collect();
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(n);
+
+    let bin_hz = (sample_rate as f32) / (n as f32);
+    let min_bin = ((cfg.min_freq_hz / bin_hz).floor() as usize).clamp(1, n / 2);
+    let max_bin = ((cfg.max_freq_hz / bin_hz).ceil() as usize).clamp(min_bin, n / 2);
+
+    let mut prev_mag = vec![0.0_f32; n / 2 + 1];
+    let mut flux = vec![0.0_f32; num_frames];
+    let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); n];
+
+    for frame in 0..num_frames {
+        let start = frame * hop;
+        for i in 0..n {
+            buf[i] = Complex::new(filtered[start + i] * hann[i], 0.0);
+        }
+        fft.process(&mut buf);
+
+        let mut sf = 0.0_f32;
+        for k in min_bin..=max_bin {
+            let mag = buf[k].norm();
+            let diff = mag - prev_mag[k];
+            if diff > 0.0 {
+                // High-frequency weighting emphasizes sharp pick/clap transients
+                let weight = 1.0 + (k as f32) / (max_bin as f32);
+                sf += diff * weight;
+            }
+            prev_mag[k] = mag;
+        }
+        flux[frame] = sf;
+    }
+
+    // Adaptive local median threshold + noise-floor gate (no dependency on global max_flux,
+    // so a single accidental loud spike cannot suppress quiet notes elsewhere in the session).
+    let median_half_win = 8usize;
+    let abs_flux_floor = noise_floor_amp * (n as f32) * 0.12;
+    let min_ioi_samples = ((cfg.min_ioi_ms / 1000.0) * (sample_rate as f64)).round() as isize;
+
+    let mut onsets: Vec<DetectedOnset> = Vec::new();
+    let mut last_onset_sample: isize = -min_ioi_samples * 2;
+    let mut last_onset_strength: f32 = 0.0;
+
+    for i in 1..(num_frames - 1) {
+        let val = flux[i];
+        if val <= flux[i - 1] || val < flux[i + 1] {
+            continue;
+        }
+
+        let lo = i.saturating_sub(median_half_win);
+        let hi = (i + median_half_win + 1).min(num_frames);
+        let mut window_vals: Vec<f32> = flux[lo..hi].to_vec();
+        window_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = window_vals[window_vals.len() / 2];
+
+        let threshold = (median * cfg.threshold_multiplier).max(abs_flux_floor);
+        if val < threshold {
+            continue;
+        }
+
+        // Refine exact attack sample in filtered time-domain signal inside this frame window
+        let frame_start = i * hop;
+        let frame_end = (frame_start + n).min(filtered.len());
+        let local_peak = filtered[frame_start..frame_end]
+            .iter()
+            .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        if local_peak < noise_floor_amp {
+            continue;
+        }
+        let refined_sample = refine_attack_sample(&filtered, frame_start, frame_end);
+
+        let dt_samples = (refined_sample as isize) - last_onset_sample;
+        if dt_samples < min_ioi_samples {
+            // Ignore secondary ring right after an attack
+            continue;
+        }
+
+        // Post-onset decay masking: suppress small string-tail/fret buzz artifacts for ~150 ms
+        // after a strong pick attack, while still letting real rapid notes (1/16, 1/32) through.
+        let dt_ms = (dt_samples as f64) * 1000.0 / (sample_rate as f64);
+        if dt_ms < 220.0 && last_onset_strength > 0.0 {
+            let decay_mask = last_onset_strength * 0.32 * ((-dt_ms / 110.0).exp() as f32);
+            if val < decay_mask {
+                continue;
+            }
+        }
+
+        last_onset_sample = refined_sample as isize;
+        last_onset_strength = val;
+        let time_ms = (refined_sample as f64) * 1000.0 / (sample_rate as f64);
+        onsets.push(DetectedOnset {
+            time_ms,
+            strength: val,
+        });
+    }
+
+    onsets
+}
+
+/// Finds the rising edge (first sample crossing 25% of local peak amplitude) in [start, end).
+fn refine_attack_sample(filtered: &[f32], start: usize, end: usize) -> usize {
+    let mut peak_idx = start;
+    let mut peak_val = 0.0_f32;
+    for (offset, &s) in filtered[start..end].iter().enumerate() {
+        let a = s.abs();
+        if a > peak_val {
+            peak_val = a;
+            peak_idx = start + offset;
+        }
+    }
+    if peak_val <= 0.0 {
+        return start;
+    }
+
+    let edge_thresh = peak_val * 0.25;
+    // Walk backwards from peak up to 128 samples (~2.6 ms at 48 kHz) to find attack onset edge
+    let search_lo = peak_idx.saturating_sub(128).max(start);
+    let mut onset = peak_idx;
+    for idx in (search_lo..=peak_idx).rev() {
+        if filtered[idx].abs() >= edge_thresh {
+            onset = idx;
+        } else if peak_idx - idx > 4 {
+            break;
+        }
+    }
+    onset
+}
+
+fn high_pass_biquad(samples: &[f32], sample_rate: f32, cutoff_hz: f32) -> Vec<f32> {
+    let w0 = 2.0 * PI * cutoff_hz / sample_rate;
+    let cos_w0 = w0.cos();
+    let sin_w0 = w0.sin();
+    let q = std::f32::consts::FRAC_1_SQRT_2; // Butterworth Q = 0.7071
+    let alpha = sin_w0 / (2.0 * q);
+
+    let b0 = (1.0 + cos_w0) * 0.5;
+    let b1 = -(1.0 + cos_w0);
+    let b2 = (1.0 + cos_w0) * 0.5;
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+
+    let b0 = b0 / a0;
+    let b1 = b1 / a0;
+    let b2 = b2 / a0;
+    let a1 = a1 / a0;
+    let a2 = a2 / a0;
+
+    let mut out = vec![0.0_f32; samples.len()];
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+
+    for (i, &x0) in samples.iter().enumerate() {
+        let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        out[i] = y0;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+    }
+    out
+}
+
+/// Estimates round-trip latency offset (ms) from a calibration recording where the user taps on each click.
+/// Returns (median_latency_ms, matched_taps_count).
+pub fn estimate_calibration_latency(
+    samples: &[f32],
+    sample_rate: u32,
+    click_times_ms: &[f64],
+) -> Option<(f64, usize)> {
+    let onsets = detect_onsets(samples, sample_rate, TransientDetectorConfig::default());
+    if onsets.is_empty() || click_times_ms.is_empty() {
+        return None;
+    }
+
+    // Skip the first 2 clicks so user locks into the tempo, then match taps in [-40ms, +250ms]
+    let skip = if click_times_ms.len() > 4 { 2 } else { 0 };
+    let mut offsets: Vec<f64> = Vec::new();
+
+    for &click_ms in &click_times_ms[skip..] {
+        let mut best: Option<f64> = None;
+        for onset in &onsets {
+            let diff = onset.time_ms - click_ms;
+            if (-40.0..=250.0).contains(&diff) {
+                match best {
+                    None => best = Some(diff),
+                    Some(prev) if diff.abs() < prev.abs() => best = Some(diff),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(d) = best {
+            offsets.push(d);
+        }
+    }
+
+    if offsets.len() < 3 {
+        return None;
+    }
+
+    offsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = offsets[offsets.len() / 2];
+    Some((median, offsets.len()))
+}

@@ -1,0 +1,17 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+src-tauri/target/
+release/
+
+# Local databases & logs
+*.db
+*.db-journal
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

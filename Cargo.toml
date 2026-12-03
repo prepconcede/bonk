@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/rhythm-core",
+    "src-tauri",
+]
+resolver = "2"
