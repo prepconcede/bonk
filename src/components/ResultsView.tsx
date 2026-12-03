@@ -323,6 +323,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                 </span>
                 <span style={{ fontSize: 12, color: "var(--muted)" }}>
                   {selectedBeat.bpm} BPM · {selectedBeat.subdivision}
+                  {!selectedBeat.isAudible ? " · тихий клик" : ""}
                 </span>
                 <span
                   className={`mono ${
@@ -407,6 +408,43 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           </div>
         )}
       </div>
+
+      {report.audibleStats && (
+        <div className="card">
+          <div className="card-title">С кликом vs В тишине (внутренний пульс)</div>
+          <div className="grid-2">
+            {[
+              { label: "Слышимый клик", stats: report.audibleStats.audible },
+              { label: "В тишине (без клика)", stats: report.audibleStats.silent },
+            ].map(({ label, stats }) => (
+              <div key={label} className="kpi-card">
+                <div className="kpi-label">{label}</div>
+                <div className="row-between" style={{ marginTop: 6 }}>
+                  <span
+                    className={`kpi-value ${
+                      stats.hitRate >= 80
+                        ? "text-good"
+                        : stats.hitRate >= 55
+                        ? "text-warn"
+                        : "text-bad"
+                    }`}
+                    style={{ marginTop: 0, fontSize: 22 }}
+                  >
+                    {stats.hitRate.toFixed(1)}%
+                  </span>
+                  <span className="mono" style={{ fontSize: 13, color: "var(--muted)" }}>
+                    {formatOffset(stats.meanOffsetMs)}
+                    {stats.stdDevMs !== null ? ` · ±${stats.stdDevMs.toFixed(1)} мс` : ""}
+                  </span>
+                </div>
+                <div className="kpi-sub">
+                  {stats.hits} из {stats.total} долей
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="grid-2">
         <div className="card">

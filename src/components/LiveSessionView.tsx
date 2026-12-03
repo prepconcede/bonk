@@ -20,6 +20,7 @@ export const LiveSessionView: React.FC<LiveSessionViewProps> = ({
   onStop,
 }) => {
   const isCountIn = tick?.isCountIn ?? true;
+  const isSilentGap = !isCountIn && tick !== null && !tick.isAudible;
   const beatsPerBar = tick?.beatsPerBar ?? 4;
   const remainingMs = tick ? Math.max(0, tick.totalMs - tick.elapsedMs) : 0;
   const progressPct =
@@ -33,9 +34,15 @@ export const LiveSessionView: React.FC<LiveSessionViewProps> = ({
         <img src="/bonk-icon.png" alt="Bonk" />
       </div>
 
-      <div className={`phase-badge ${isCountIn ? "count-in" : "play"}`}>
+      <div
+        className={`phase-badge ${
+          isCountIn ? "count-in" : isSilentGap ? "silent-gap" : "play"
+        }`}
+      >
         {isCountIn
           ? `ПРИВЫКАЙ К ПУЛЬСУ (${tick?.barIndex ?? 1} / ${tick?.activeBars ?? 2})`
+          : isSilentGap
+          ? "ТИШИНА — ДЕРЖИ ПУЛЬС"
           : "ИГРАЙ"}
       </div>
 
@@ -46,7 +53,9 @@ export const LiveSessionView: React.FC<LiveSessionViewProps> = ({
         </div>
         <div className="hero-metric">
           <div className="hero-value sub">{tick?.subdivision ?? "--"}</div>
-          <div className="hero-label">ПУЛЬСАЦИЯ</div>
+          <div className="hero-label">
+            {tick?.nextSubdivision ? `ДАЛЕЕ: ${tick.nextSubdivision}` : "ПУЛЬСАЦИЯ"}
+          </div>
         </div>
       </div>
 

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use audio::{AudioDevicesInfo, CalibrationResult, LastSessionAudio};
 use db::{Database, SessionSummary};
 use rhythm_core::{
-    build_report, extract_waveform_slice, generate_session_plan, BeatResult, SessionConfig,
-    SessionReport, WaveformSlice,
+    build_report, extract_waveform_slice, generate_session_plan, BeatResult, ClickTimbre,
+    HistoryAnalytics, SessionConfig, SessionReport, WaveformSlice,
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -190,6 +190,11 @@ fn delete_session(state: State<'_, AppState>, session_id: i64) -> Result<(), Str
 }
 
 #[tauri::command]
+fn get_history_analytics(state: State<'_, AppState>) -> Result<HistoryAnalytics, String> {
+    state.db.get_history_analytics(20)
+}
+
+#[tauri::command]
 fn recalculate_report(
     report: SessionReport,
     new_tolerance_ms: f64,
@@ -268,6 +273,21 @@ fn stop_beat_snippet(state: State<'_, AppState>) {
     state.stop_snippet_inner();
 }
 
+#[tauri::command]
+fn preview_click_timbre(
+    state: State<'_, AppState>,
+    timbre: ClickTimbre,
+    output_device: Option<String>,
+) -> Result<(), String> {
+    state.stop_snippet_inner();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    audio::spawn_timbre_preview(timbre, output_device, Arc::clone(&stop_flag))?;
+    if let Ok(mut guard) = state.snippet_stop.lock() {
+        *guard = Some(stop_flag);
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -302,11 +322,13 @@ pub fn run() {
             list_sessions,
             get_session_report,
             delete_session,
+            get_history_analytics,
             recalculate_report,
             has_session_audio,
             get_beat_waveform,
             play_beat_snippet,
             stop_beat_snippet,
+            preview_click_timbre,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bonk application");

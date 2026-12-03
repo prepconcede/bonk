@@ -6,8 +6,8 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
 use rhythm_core::{
-    analyze_session, estimate_calibration_latency, ClickEvent, ClickSynthesizer, SessionPlan,
-    SessionReport, Subdivision,
+    analyze_session, estimate_calibration_latency, ClickEvent, ClickSynthesizer, ClickTimbre,
+    SessionPlan, SessionReport, Subdivision,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -56,8 +56,10 @@ pub struct SessionTickPayload {
     pub beat_in_bar: u8,
     pub beats_per_bar: u8,
     pub is_count_in: bool,
+    pub is_audible: bool,
     pub bpm: u16,
     pub subdivision: Subdivision,
+    pub next_subdivision: Option<Subdivision>,
     pub elapsed_ms: f64,
     pub total_ms: f64,
 }
@@ -454,7 +456,12 @@ pub fn spawn_training_session(
                 let _ = rec_tx.send(mono.to_vec());
             })?;
 
-            let mut synth = ClickSynthesizer::from_clicks(&plan.clicks, plan.total_duration_ms, out_sr);
+            let mut synth = ClickSynthesizer::from_clicks_with_timbre(
+                &plan.clicks,
+                plan.total_duration_ms,
+                out_sr,
+                plan.config.click_timbre,
+            );
             let finished = Arc::new(AtomicBool::new(false));
             let fin_clone = Arc::clone(&finished);
             let elapsed_samples = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -474,6 +481,15 @@ pub fn spawn_training_session(
                             .get(ev.block_index)
                             .map(|b| if ev.is_count_in { b.count_in_bars } else { b.active_bars })
                             .unwrap_or(4);
+                        // Look ahead one bar inside the same block to preview upcoming Pyramid subdivision change
+                        let next_subdivision = clicks_for_cb
+                            .get(ev_idx + beats_per_bar as usize)
+                            .filter(|nxt| {
+                                nxt.block_index == ev.block_index
+                                    && !nxt.is_count_in
+                                    && nxt.subdivision != ev.subdivision
+                            })
+                            .map(|nxt| nxt.subdivision);
                         let payload = SessionTickPayload {
                             block_index: ev.block_index,
                             total_blocks: blocks_for_cb.len(),
@@ -482,8 +498,10 @@ pub fn spawn_training_session(
                             beat_in_bar: ev.beat_in_bar,
                             beats_per_bar,
                             is_count_in: ev.is_count_in,
+                            is_audible: ev.is_audible,
                             bpm: ev.bpm,
                             subdivision: ev.subdivision,
+                            next_subdivision,
                             elapsed_ms: ev.active_elapsed_ms,
                             total_ms,
                         };
@@ -660,7 +678,12 @@ pub fn spawn_beat_snippet(
         })
         .collect();
 
-    let mut synth = ClickSynthesizer::from_clicks(&snippet_clicks, duration_ms, out_sr);
+    let mut synth = ClickSynthesizer::from_clicks_with_timbre(
+        &snippet_clicks,
+        duration_ms,
+        out_sr,
+        last_audio.plan.config.click_timbre,
+    );
     let fade_len = ((0.015 * out_sr as f32) as usize).max(1);
     let mut mixed = Vec::with_capacity(total_out_samples);
 
@@ -723,4 +746,70 @@ pub fn spawn_beat_snippet(
     ready_rx
         .recv()
         .map_err(|_| "Поток воспроизведения завершился неожиданно".to_string())?
+}
+
+/// Plays a short 4-beat preview (1 accent + 3 regular beats at 120 BPM) of a chosen click timbre.
+pub fn spawn_timbre_preview(
+    timbre: ClickTimbre,
+    output_name: Option<String>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    thread::spawn(move || {
+        let setup = (|| {
+            let dev = find_output_device(output_name.as_deref())?;
+            let out_sr = dev
+                .default_output_config()
+                .map_err(|e| e.to_string())?
+                .sample_rate()
+                .0;
+            let clicks: Vec<ClickEvent> = (0..4)
+                .map(|i| ClickEvent {
+                    time_ms: 40.0 + (i as f64) * 320.0,
+                    active_elapsed_ms: 0.0,
+                    block_index: 0,
+                    bar_index: 1,
+                    beat_in_bar: i as u8,
+                    is_count_in: false,
+                    is_accent: i == 0,
+                    is_audible: true,
+                    is_scored_downbeat: false,
+                    bpm: 120,
+                    subdivision: Subdivision::Quarter,
+                })
+                .collect();
+            let mut synth = ClickSynthesizer::from_clicks_with_timbre(&clicks, 1380.0, out_sr, timbre);
+            let finished = Arc::new(AtomicBool::new(false));
+            let fin_clone = Arc::clone(&finished);
+
+            let (stream, _) = build_output_stream(&dev, move || {
+                let (s, _) = synth.next_sample();
+                if synth.is_finished() {
+                    fin_clone.store(true, Ordering::Relaxed);
+                }
+                s
+            })?;
+            stream
+                .play()
+                .map_err(|e| format!("Не удалось воспроизвести тембр: {e}"))?;
+            Ok((stream, finished))
+        })();
+
+        match setup {
+            Ok((stream, finished)) => {
+                let _ = ready_tx.send(Ok(()));
+                while !finished.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                drop(stream);
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        }
+    });
+
+    ready_rx
+        .recv()
+        .map_err(|_| "Поток превью тембра завершился неожиданно".to_string())?
 }

@@ -6,18 +6,24 @@ pub enum Subdivision {
     Quarter,
     #[serde(rename = "1/8")]
     Eighth,
+    #[serde(rename = "1/8T")]
+    EighthTriplet,
     #[serde(rename = "1/16")]
     Sixteenth,
+    #[serde(rename = "1/16T")]
+    SixteenthTriplet,
     #[serde(rename = "1/32")]
     ThirtySecond,
 }
 
 impl Subdivision {
-    pub fn all() -> [Subdivision; 4] {
+    pub fn all() -> [Subdivision; 6] {
         [
             Subdivision::Quarter,
             Subdivision::Eighth,
+            Subdivision::EighthTriplet,
             Subdivision::Sixteenth,
+            Subdivision::SixteenthTriplet,
             Subdivision::ThirtySecond,
         ]
     }
@@ -26,7 +32,9 @@ impl Subdivision {
         match self {
             Subdivision::Quarter => "1/4",
             Subdivision::Eighth => "1/8",
+            Subdivision::EighthTriplet => "1/8T",
             Subdivision::Sixteenth => "1/16",
+            Subdivision::SixteenthTriplet => "1/16T",
             Subdivision::ThirtySecond => "1/32",
         }
     }
@@ -35,7 +43,9 @@ impl Subdivision {
         match self {
             Subdivision::Quarter => 1.0,
             Subdivision::Eighth => 2.0,
+            Subdivision::EighthTriplet => 3.0,
             Subdivision::Sixteenth => 4.0,
+            Subdivision::SixteenthTriplet => 6.0,
             Subdivision::ThirtySecond => 8.0,
         }
     }
@@ -49,11 +59,41 @@ impl Subdivision {
         match s {
             "1/4" => Some(Subdivision::Quarter),
             "1/8" => Some(Subdivision::Eighth),
+            "1/8T" => Some(Subdivision::EighthTriplet),
             "1/16" => Some(Subdivision::Sixteenth),
+            "1/16T" => Some(Subdivision::SixteenthTriplet),
             "1/32" => Some(Subdivision::ThirtySecond),
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GapClickMode {
+    #[default]
+    Off,
+    TwoOnTwoOff,
+    ThreeOnOneOff,
+    Random,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrainingMode {
+    #[default]
+    RandomBlocks,
+    Pyramid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClickTimbre {
+    #[default]
+    Sine,
+    Woodblock,
+    Rimshot,
+    HiHat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +119,15 @@ pub struct SessionConfig {
     /// Adaptive threshold multiplier for spectral flux peak picking (default 1.8; lower = more sensitive)
     #[serde(default = "default_detector_sensitivity")]
     pub detector_sensitivity: f32,
+    #[serde(default)]
+    pub gap_click: GapClickMode,
+    #[serde(default)]
+    pub training_mode: TrainingMode,
+    /// Number of bars per subdivision step in Pyramid mode (default 2)
+    #[serde(default = "default_pyramid_bars_per_step")]
+    pub pyramid_bars_per_step: u8,
+    #[serde(default)]
+    pub click_timbre: ClickTimbre,
 }
 
 fn default_beats_per_bar() -> u8 {
@@ -95,6 +144,12 @@ fn default_noise_floor_db() -> f32 {
 }
 fn default_detector_sensitivity() -> f32 {
     1.8
+}
+fn default_pyramid_bars_per_step() -> u8 {
+    2
+}
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +208,26 @@ pub struct BeatResult {
     pub delta_ms: Option<f64>,
     pub is_hit: bool,
     pub is_missed: bool,
+    #[serde(default = "default_true")]
+    pub is_audible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupTimingStats {
+    pub total: usize,
+    pub hits: usize,
+    pub missed: usize,
+    pub hit_rate: f64,
+    pub mean_offset_ms: Option<f64>,
+    pub std_dev_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudibilityComparison {
+    pub audible: GroupTimingStats,
+    pub silent: GroupTimingStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +272,8 @@ pub struct SessionReport {
     pub missed_beats: usize,
     pub by_subdivision: Vec<SubdivisionStats>,
     pub by_bpm_bucket: Vec<BpmBucketStats>,
+    #[serde(default)]
+    pub audible_stats: Option<AudibilityComparison>,
     pub beats: Vec<BeatResult>,
 }
 
@@ -210,4 +287,54 @@ pub struct WaveformSlice {
     pub tolerance_ms: f64,
     /// Normalized peak amplitudes [0..1] across evenly spaced bins in [start_ms, end_ms]
     pub peaks: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTrendPoint {
+    pub session_id: i64,
+    pub started_at: String,
+    pub hit_rate: f64,
+    pub mean_offset_ms: Option<f64>,
+    pub std_dev_ms: Option<f64>,
+    pub total_beats: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeatPositionStats {
+    /// 0-based beat index in bar (0 = beat 1)
+    pub beat_in_bar: u8,
+    pub stats: GroupTimingStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarDriftStats {
+    pub early_bars: GroupTimingStats,
+    pub late_bars: GroupTimingStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeakSpotRecommendation {
+    pub subdivision: Subdivision,
+    pub min_bpm: u16,
+    pub max_bpm: u16,
+    pub hit_rate: f64,
+    pub mean_offset_ms: Option<f64>,
+    pub sample_count: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAnalytics {
+    pub sessions_analyzed: usize,
+    pub total_beats: usize,
+    pub trend: Vec<SessionTrendPoint>,
+    pub by_beat_in_bar: Vec<BeatPositionStats>,
+    pub bar_drift: Option<BarDriftStats>,
+    pub audible_stats: Option<AudibilityComparison>,
+    pub weak_spot: Option<WeakSpotRecommendation>,
 }

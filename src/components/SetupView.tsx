@@ -2,9 +2,12 @@ import React, { useState } from "react";
 import {
   ALL_SUBDIVISIONS,
   AudioDevicesInfo,
+  ClickTimbre,
+  GapClickMode,
   SessionConfig,
   SessionPreset,
   Subdivision,
+  TrainingMode,
 } from "../types";
 
 interface SetupViewProps {
@@ -26,6 +29,7 @@ interface SetupViewProps {
   onSelectChannel: (ch: number) => void;
   onRefreshDevices: () => void;
   onOpenCalibration: () => void;
+  onPreviewTimbre: (timbre: ClickTimbre) => void;
   onStart: () => void;
 }
 
@@ -34,6 +38,25 @@ const DURATION_PRESETS = [
   { label: "3 мин", sec: 180 },
   { label: "5 мин", sec: 300 },
   { label: "10 мин", sec: 600 },
+];
+
+const GAP_CLICK_OPTIONS: { value: GapClickMode; label: string }[] = [
+  { value: "off", label: "Выкл" },
+  { value: "twoOnTwoOff", label: "2 через 2" },
+  { value: "threeOnOneOff", label: "3 через 1" },
+  { value: "random", label: "Случайно" },
+];
+
+const TRAINING_MODE_OPTIONS: { value: TrainingMode; label: string }[] = [
+  { value: "randomBlocks", label: "Случайные блоки" },
+  { value: "pyramid", label: "Пирамида" },
+];
+
+const TIMBRE_OPTIONS: { value: ClickTimbre; label: string }[] = [
+  { value: "sine", label: "Синус" },
+  { value: "woodblock", label: "Вудблок" },
+  { value: "rimshot", label: "Римшот" },
+  { value: "hiHat", label: "Хай-хэт" },
 ];
 
 export const SetupView: React.FC<SetupViewProps> = ({
@@ -55,6 +78,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   onSelectChannel,
   onRefreshDevices,
   onOpenCalibration,
+  onPreviewTimbre,
   onStart,
 }) => {
   const [addingPreset, setAddingPreset] = useState(false);
@@ -255,7 +279,46 @@ export const SetupView: React.FC<SetupViewProps> = ({
           </div>
 
           <div className="field">
-            <label>Длительности (случайная смена каждый блок)</label>
+            <label>Режим тренировки</label>
+            <div className="pill-group">
+              {TRAINING_MODE_OPTIONS.map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  className={`pill ${config.trainingMode === m.value ? "active" : ""}`}
+                  style={{ fontSize: 13, padding: "7px 12px" }}
+                  onClick={() => onChangeConfig({ ...config, trainingMode: m.value })}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {config.trainingMode === "pyramid" && (
+              <div className="row" style={{ marginTop: 4, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                  Смена длительности без count-in каждые:
+                </span>
+                {[1, 2, 4].map((bars) => (
+                  <button
+                    key={bars}
+                    type="button"
+                    className={`pill ${config.pyramidBarsPerStep === bars ? "active" : ""}`}
+                    style={{ padding: "3px 9px", fontSize: 12 }}
+                    onClick={() => onChangeConfig({ ...config, pyramidBarsPerStep: bars })}
+                  >
+                    {bars} {bars === 1 ? "такт" : bars < 5 ? "такта" : "тактов"}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="field">
+            <label>
+              {config.trainingMode === "pyramid"
+                ? "Длительности (ступеньки пирамиды вверх-вниз)"
+                : "Длительности (случайная смена каждый блок)"}
+            </label>
             <div className="pill-group">
               {ALL_SUBDIVISIONS.map((sub) => (
                 <button
@@ -265,6 +328,23 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   onClick={() => toggleSubdivision(sub)}
                 >
                   {sub}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="field">
+            <label>Gap-Click (исчезающий клик)</label>
+            <div className="pill-group">
+              {GAP_CLICK_OPTIONS.map((g) => (
+                <button
+                  key={g.value}
+                  type="button"
+                  className={`pill ${config.gapClick === g.value ? "active" : ""}`}
+                  style={{ fontSize: 12, padding: "6px 11px" }}
+                  onClick={() => onChangeConfig({ ...config, gapClick: g.value })}
+                >
+                  {g.label}
                 </button>
               ))}
             </div>
@@ -368,6 +448,27 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div className="field">
+            <label>Тембр клика (нажми для прослушивания)</label>
+            <div className="pill-group">
+              {TIMBRE_OPTIONS.map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  className={`pill ${config.clickTimbre === t.value ? "active" : ""}`}
+                  style={{ fontSize: 12, padding: "6px 11px" }}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onChangeConfig({ ...config, clickTimbre: t.value });
+                    onPreviewTimbre(t.value);
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="field">

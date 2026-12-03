@@ -1,6 +1,10 @@
-export type Subdivision = "1/4" | "1/8" | "1/16" | "1/32";
+export type Subdivision = "1/4" | "1/8" | "1/8T" | "1/16" | "1/16T" | "1/32";
 
-export const ALL_SUBDIVISIONS: Subdivision[] = ["1/4", "1/8", "1/16", "1/32"];
+export const ALL_SUBDIVISIONS: Subdivision[] = ["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
+
+export type GapClickMode = "off" | "twoOnTwoOff" | "threeOnOneOff" | "random";
+export type TrainingMode = "randomBlocks" | "pyramid";
+export type ClickTimbre = "sine" | "woodblock" | "rimshot" | "hiHat";
 
 export interface InputDeviceInfo {
   name: string;
@@ -32,6 +36,10 @@ export interface SessionConfig {
   maxActiveBars: number;
   noiseFloorDb: number;
   detectorSensitivity: number;
+  gapClick: GapClickMode;
+  trainingMode: TrainingMode;
+  pyramidBarsPerStep: number;
+  clickTimbre: ClickTimbre;
 }
 
 export interface SessionPreset {
@@ -57,8 +65,10 @@ export interface SessionTickPayload {
   beatInBar: number;
   beatsPerBar: number;
   isCountIn: boolean;
+  isAudible: boolean;
   bpm: number;
   subdivision: Subdivision;
+  nextSubdivision: Subdivision | null;
   elapsedMs: number;
   totalMs: number;
 }
@@ -74,6 +84,21 @@ export interface BeatResult {
   deltaMs: number | null;
   isHit: boolean;
   isMissed: boolean;
+  isAudible: boolean;
+}
+
+export interface GroupTimingStats {
+  total: number;
+  hits: number;
+  missed: number;
+  hitRate: number;
+  meanOffsetMs: number | null;
+  stdDevMs: number | null;
+}
+
+export interface AudibilityComparison {
+  audible: GroupTimingStats;
+  silent: GroupTimingStats;
 }
 
 export interface SubdivisionStats {
@@ -112,6 +137,7 @@ export interface SessionReport {
   missedBeats: number;
   bySubdivision: SubdivisionStats[];
   byBpmBucket: BpmBucketStats[];
+  audibleStats?: AudibilityComparison | null;
   beats: BeatResult[];
 }
 
@@ -132,4 +158,43 @@ export interface SessionSummary {
 export interface CalibrationResult {
   latencyMs: number;
   matchedTaps: number;
+}
+
+export interface SessionTrendPoint {
+  sessionId: number;
+  startedAt: string;
+  hitRate: number;
+  meanOffsetMs: number | null;
+  stdDevMs: number | null;
+  totalBeats: number;
+}
+
+export interface BeatPositionStats {
+  beatInBar: number;
+  stats: GroupTimingStats;
+}
+
+export interface BarDriftStats {
+  earlyBars: GroupTimingStats;
+  lateBars: GroupTimingStats;
+}
+
+export interface WeakSpotRecommendation {
+  subdivision: Subdivision;
+  minBpm: number;
+  maxBpm: number;
+  hitRate: number;
+  meanOffsetMs: number | null;
+  sampleCount: number;
+  summary: string;
+}
+
+export interface HistoryAnalytics {
+  sessionsAnalyzed: number;
+  totalBeats: number;
+  trend: SessionTrendPoint[];
+  byBeatInBar: BeatPositionStats[];
+  barDrift: BarDriftStats | null;
+  audibleStats: AudibilityComparison | null;
+  weakSpot: WeakSpotRecommendation | null;
 }

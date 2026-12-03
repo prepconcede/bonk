@@ -1,7 +1,10 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use rhythm_core::{build_report, BeatResult, SessionPlan, SessionReport, Subdivision};
+use rhythm_core::{
+    build_report, compute_history_analytics, BeatResult, HistoryAnalytics, SessionPlan,
+    SessionReport, SessionTrendPoint, Subdivision,
+};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -90,14 +93,19 @@ impl Database {
                 delta_ms REAL,
                 is_hit INTEGER NOT NULL,
                 is_missed INTEGER NOT NULL,
+                is_audible INTEGER NOT NULL DEFAULT 1,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
             "#,
         )
         .map_err(|e| format!("Failed to init DB schema: {e}"))?;
-        // Safe migration for existing v0.1 databases without beat_in_bar column
+        // Safe migrations for existing databases
         let _ = conn.execute(
             "ALTER TABLE beat_events ADD COLUMN beat_in_bar INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE beat_events ADD COLUMN is_audible INTEGER NOT NULL DEFAULT 1",
             [],
         );
         Ok(())
@@ -191,8 +199,8 @@ impl Database {
                 r#"
                 INSERT INTO beat_events (
                     session_id, block_index, bar_index, beat_in_bar, bpm, subdivision,
-                    target_ms, detected_ms, delta_ms, is_hit, is_missed
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    target_ms, detected_ms, delta_ms, is_hit, is_missed, is_audible
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 "#,
                 params![
                     session_id,
@@ -206,6 +214,7 @@ impl Database {
                     ev.delta_ms,
                     if ev.is_hit { 1 } else { 0 },
                     if ev.is_missed { 1 } else { 0 },
+                    if ev.is_audible { 1 } else { 0 },
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -279,7 +288,7 @@ impl Database {
             .prepare(
                 r#"
                 SELECT block_index, bar_index, beat_in_bar, bpm, subdivision, target_ms,
-                       detected_ms, delta_ms, is_hit, is_missed
+                       detected_ms, delta_ms, is_hit, is_missed, is_audible
                 FROM beat_events
                 WHERE session_id = ?1
                 ORDER BY id ASC
@@ -302,6 +311,7 @@ impl Database {
                     delta_ms: row.get(7)?,
                     is_hit: row.get::<_, i64>(8)? != 0,
                     is_missed: row.get::<_, i64>(9)? != 0,
+                    is_audible: row.get::<_, i64>(10)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -327,5 +337,86 @@ impl Database {
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn get_history_analytics(&self, limit_sessions: usize) -> Result<HistoryAnalytics, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let lim = limit_sessions.clamp(1, 50) as i64;
+
+        let mut s_stmt = conn
+            .prepare(
+                r#"
+                SELECT id, started_at, hit_rate, mean_offset_ms, std_dev_ms, total_beats
+                FROM sessions
+                ORDER BY id DESC
+                LIMIT ?1
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let s_rows = s_stmt
+            .query_map(params![lim], |row| {
+                Ok(SessionTrendPoint {
+                    session_id: row.get(0)?,
+                    started_at: row.get(1)?,
+                    hit_rate: row.get(2)?,
+                    mean_offset_ms: row.get(3)?,
+                    std_dev_ms: row.get(4)?,
+                    total_beats: row.get::<_, i64>(5)? as usize,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut trend = Vec::new();
+        for r in s_rows {
+            trend.push(r.map_err(|e| e.to_string())?);
+        }
+        // Chronological order (oldest -> newest) for trend chart
+        trend.reverse();
+
+        if trend.is_empty() {
+            return Ok(compute_history_analytics(trend, &[]));
+        }
+
+        let mut b_stmt = conn
+            .prepare(
+                r#"
+                SELECT block_index, bar_index, beat_in_bar, bpm, subdivision, target_ms,
+                       detected_ms, delta_ms, is_hit, is_missed, is_audible
+                FROM beat_events
+                WHERE session_id IN (
+                    SELECT id FROM sessions ORDER BY id DESC LIMIT ?1
+                )
+                ORDER BY id ASC
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let b_rows = b_stmt
+            .query_map(params![lim], |row| {
+                let sub_str: String = row.get(4)?;
+                let sub = Subdivision::from_label(&sub_str).unwrap_or(Subdivision::Quarter);
+                Ok(BeatResult {
+                    block_index: row.get::<_, i64>(0)? as usize,
+                    bar_index: row.get(1)?,
+                    beat_in_bar: row.get(2)?,
+                    bpm: row.get(3)?,
+                    subdivision: sub,
+                    target_ms: row.get(5)?,
+                    detected_ms: row.get(6)?,
+                    delta_ms: row.get(7)?,
+                    is_hit: row.get::<_, i64>(8)? != 0,
+                    is_missed: row.get::<_, i64>(9)? != 0,
+                    is_audible: row.get::<_, i64>(10)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut beats = Vec::new();
+        for r in b_rows {
+            beats.push(r.map_err(|e| e.to_string())?);
+        }
+
+        Ok(compute_history_analytics(trend, &beats))
     }
 }

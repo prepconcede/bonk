@@ -337,6 +337,12 @@ input[type="range"] {
   border: 1px solid var(--accent);
 }
 
+.phase-badge.silent-gap {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--blue);
+  border: 1px solid var(--blue);
+}
+
 .live-hero {
   display: flex;
   align-items: baseline;

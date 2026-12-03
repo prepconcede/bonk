@@ -4,7 +4,10 @@ pub mod models;
 pub mod scheduler;
 pub mod transient;
 
-pub use analyzer::{analyze_session, analyze_with_onsets, build_report, extract_waveform_slice};
+pub use analyzer::{
+    analyze_session, analyze_with_onsets, build_report, compute_history_analytics,
+    extract_waveform_slice,
+};
 pub use metronome::ClickSynthesizer;
 pub use models::*;
 pub use scheduler::generate_session_plan;
@@ -69,6 +72,10 @@ mod tests {
             max_active_bars: 4,
             noise_floor_db: -48.0,
             detector_sensitivity: 1.8,
+            gap_click: GapClickMode::Off,
+            training_mode: TrainingMode::RandomBlocks,
+            pyramid_bars_per_step: 2,
+            click_timbre: ClickTimbre::Sine,
         };
         let plan = generate_session_plan(&config, Some(42));
         let scored: Vec<f64> = plan
@@ -123,6 +130,10 @@ mod tests {
             max_active_bars: 4,
             noise_floor_db: -48.0,
             detector_sensitivity: 1.8,
+            gap_click: GapClickMode::Off,
+            training_mode: TrainingMode::RandomBlocks,
+            pyramid_bars_per_step: 2,
+            click_timbre: ClickTimbre::Sine,
         };
         let plan = generate_session_plan(&config, Some(7));
 
@@ -227,5 +238,154 @@ mod tests {
             "expected real attack at 960ms, got {} ms",
             onsets[0].time_ms
         );
+    }
+
+    #[test]
+    fn gap_click_two_on_two_off_mutes_bars_3_4_and_keeps_scoring() {
+        let config = SessionConfig {
+            min_bpm: 120,
+            max_bpm: 120,
+            duration_sec: 16,
+            subdivisions: vec![Subdivision::EighthTriplet],
+            tolerance_ms: 10.0,
+            beats_per_bar: 4,
+            active_click_beats: None,
+            min_active_bars: 4,
+            max_active_bars: 4,
+            noise_floor_db: -48.0,
+            detector_sensitivity: 1.8,
+            gap_click: GapClickMode::TwoOnTwoOff,
+            training_mode: TrainingMode::RandomBlocks,
+            pyramid_bars_per_step: 2,
+            click_timbre: ClickTimbre::Woodblock,
+        };
+        let plan = generate_session_plan(&config, Some(11));
+        let active: Vec<&ClickEvent> = plan.clicks.iter().filter(|c| !c.is_count_in).collect();
+        assert!(!active.is_empty());
+        for c in &active {
+            let expected_audible = c.bar_index <= 2;
+            assert_eq!(c.is_audible, expected_audible, "bar {}", c.bar_index);
+            assert!(c.is_scored_downbeat);
+        }
+    }
+
+    #[test]
+    fn pyramid_mode_steps_subdivisions_without_count_in() {
+        let config = SessionConfig {
+            min_bpm: 120,
+            max_bpm: 120,
+            duration_sec: 20,
+            subdivisions: vec![
+                Subdivision::Quarter,
+                Subdivision::EighthTriplet,
+                Subdivision::Sixteenth,
+            ],
+            tolerance_ms: 10.0,
+            beats_per_bar: 4,
+            active_click_beats: None,
+            min_active_bars: 4,
+            max_active_bars: 8,
+            noise_floor_db: -48.0,
+            detector_sensitivity: 1.8,
+            gap_click: GapClickMode::Off,
+            training_mode: TrainingMode::Pyramid,
+            pyramid_bars_per_step: 2,
+            click_timbre: ClickTimbre::Rimshot,
+        };
+        let plan = generate_session_plan(&config, Some(5));
+        // Sequence: 1/4, 1/8T, 1/16, 1/8T, 1/4 -> 5 steps * 2 bars = 10 active bars in 1 block
+        let block0_active: Vec<&ClickEvent> = plan
+            .clicks
+            .iter()
+            .filter(|c| c.block_index == 0 && !c.is_count_in && c.beat_in_bar == 0)
+            .collect();
+        assert_eq!(block0_active.len(), 10);
+        assert_eq!(block0_active[0].subdivision, Subdivision::Quarter);
+        assert_eq!(block0_active[2].subdivision, Subdivision::EighthTriplet);
+        assert_eq!(block0_active[4].subdivision, Subdivision::Sixteenth);
+        assert_eq!(block0_active[6].subdivision, Subdivision::EighthTriplet);
+        assert_eq!(block0_active[8].subdivision, Subdivision::Quarter);
+    }
+
+    #[test]
+    fn all_click_timbres_produce_non_zero_bounded_audio() {
+        let click = ClickEvent {
+            time_ms: 0.0,
+            active_elapsed_ms: 0.0,
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            is_count_in: false,
+            is_accent: true,
+            is_audible: true,
+            is_scored_downbeat: true,
+            bpm: 120,
+            subdivision: Subdivision::Quarter,
+        };
+        for timbre in [
+            ClickTimbre::Sine,
+            ClickTimbre::Woodblock,
+            ClickTimbre::Rimshot,
+            ClickTimbre::HiHat,
+        ] {
+            let mut synth = ClickSynthesizer::from_clicks_with_timbre(&[click.clone()], 100.0, 48_000, timbre);
+            let mut peak = 0.0_f32;
+            while !synth.is_finished() {
+                let (s, _) = synth.next_sample();
+                assert!(s.is_finite() && s.abs() <= 1.0, "timbre {timbre:?} out of bounds: {s}");
+                peak = peak.max(s.abs());
+            }
+            assert!(peak > 0.1, "timbre {timbre:?} produced silence (peak={peak})");
+        }
+    }
+
+    #[test]
+    fn history_analytics_identifies_weak_spot_and_bar_drift() {
+        let mut beats = Vec::new();
+        // 1/4 at 100 BPM: solid hits on bars 1-2
+        for i in 0..12 {
+            beats.push(BeatResult {
+                block_index: 0,
+                bar_index: if i < 6 { 1 } else { 2 },
+                beat_in_bar: (i % 4) as u8,
+                bpm: 100,
+                subdivision: Subdivision::Quarter,
+                target_ms: i as f64 * 600.0,
+                detected_ms: Some(i as f64 * 600.0 + 2.0),
+                delta_ms: Some(2.0),
+                is_hit: true,
+                is_missed: false,
+                is_audible: true,
+            });
+        }
+        // 1/16 at 130 BPM on bars 5-6: rushing misses (-16 ms)
+        for i in 0..12 {
+            beats.push(BeatResult {
+                block_index: 1,
+                bar_index: if i < 6 { 5 } else { 6 },
+                beat_in_bar: (i % 4) as u8,
+                bpm: 130,
+                subdivision: Subdivision::Sixteenth,
+                target_ms: 10_000.0 + i as f64 * 460.0,
+                detected_ms: Some(10_000.0 + i as f64 * 460.0 - 16.0),
+                delta_ms: Some(-16.0),
+                is_hit: false,
+                is_missed: false,
+                is_audible: false,
+            });
+        }
+
+        let analytics = compute_history_analytics(vec![], &beats);
+        assert_eq!(analytics.total_beats, 24);
+        assert_eq!(analytics.by_beat_in_bar.len(), 4);
+        assert!(analytics.audible_stats.is_some());
+
+        let drift = analytics.bar_drift.expect("expected bar drift");
+        assert!(drift.early_bars.hit_rate > 95.0);
+        assert!(drift.late_bars.hit_rate < 5.0);
+
+        let weak = analytics.weak_spot.expect("expected weak spot");
+        assert_eq!(weak.subdivision, Subdivision::Sixteenth);
+        assert!(weak.min_bpm <= 130 && weak.max_bpm >= 130);
     }
 }

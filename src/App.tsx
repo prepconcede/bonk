@@ -3,11 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   AudioDevicesInfo,
+  ClickTimbre,
+  HistoryAnalytics,
   SessionConfig,
   SessionPreset,
   SessionReport,
   SessionSummary,
   SessionTickPayload,
+  WeakSpotRecommendation,
 } from "./types";
 import { SetupView } from "./components/SetupView";
 import { LiveSessionView } from "./components/LiveSessionView";
@@ -33,6 +36,10 @@ const DEFAULT_CONFIG: SessionConfig = {
   maxActiveBars: 8,
   noiseFloorDb: -48,
   detectorSensitivity: 1.8,
+  gapClick: "off",
+  trainingMode: "randomBlocks",
+  pyramidBarsPerStep: 2,
+  clickTimbre: "sine",
 };
 
 function loadStoredConfig(): SessionConfig {
@@ -93,6 +100,7 @@ export const App: React.FC = () => {
   const [liveTick, setLiveTick] = useState<SessionTickPayload | null>(null);
   const [report, setReport] = useState<SessionReport | null>(null);
   const [history, setHistory] = useState<SessionSummary[]>([]);
+  const [analytics, setAnalytics] = useState<HistoryAnalytics | null>(null);
 
   const loadDevices = useCallback(async () => {
     try {
@@ -142,8 +150,12 @@ export const App: React.FC = () => {
 
   const loadHistory = useCallback(async () => {
     try {
-      const list = await invoke<SessionSummary[]>("list_sessions");
+      const [list, stats] = await Promise.all([
+        invoke<SessionSummary[]>("list_sessions"),
+        invoke<HistoryAnalytics>("get_history_analytics"),
+      ]);
       setHistory(list);
+      setAnalytics(stats);
     } catch {
       // ignore
     }
@@ -256,6 +268,13 @@ export const App: React.FC = () => {
     setPresets((prev) => prev.filter((p) => p.id !== id));
   };
 
+  const handlePreviewTimbre = (timbre: ClickTimbre) => {
+    invoke("preview_click_timbre", {
+      timbre,
+      outputDevice: selectedOutput || null,
+    }).catch(() => {});
+  };
+
   // Global keyboard shortcuts (Space: start/stop, R: repeat from results, Esc: back/close)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -314,6 +333,17 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
+  };
+
+  const handleTrainWeakSpot = (weak: WeakSpotRecommendation) => {
+    setConfig((prev) => ({
+      ...prev,
+      minBpm: weak.minBpm,
+      maxBpm: weak.maxBpm,
+      subdivisions: [weak.subdivision],
+      trainingMode: "randomBlocks",
+    }));
+    setScreen("setup");
   };
 
   return (
@@ -379,6 +409,7 @@ export const App: React.FC = () => {
           onSelectChannel={setChannelIndex}
           onRefreshDevices={loadDevices}
           onOpenCalibration={() => setShowCalibration(true)}
+          onPreviewTimbre={handlePreviewTimbre}
           onStart={handleStartSession}
         />
       )}
@@ -403,8 +434,10 @@ export const App: React.FC = () => {
       {screen === "history" && (
         <HistoryView
           sessions={history}
+          analytics={analytics}
           onOpen={handleOpenHistorySession}
           onDelete={handleDeleteHistorySession}
+          onTrainWeakSpot={handleTrainWeakSpot}
         />
       )}
 

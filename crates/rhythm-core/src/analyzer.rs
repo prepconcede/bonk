@@ -1,6 +1,7 @@
 use crate::models::{
-    BeatResult, BpmBucketStats, SessionPlan, SessionReport, Subdivision, SubdivisionStats,
-    WaveformSlice,
+    AudibilityComparison, BarDriftStats, BeatPositionStats, BeatResult, BpmBucketStats,
+    GroupTimingStats, HistoryAnalytics, SessionPlan, SessionReport, SessionTrendPoint,
+    Subdivision, SubdivisionStats, WaveformSlice, WeakSpotRecommendation,
 };
 use crate::transient::{detect_onsets, DetectedOnset, TransientDetectorConfig};
 
@@ -192,6 +193,7 @@ pub fn analyze_with_detected_onsets(
             delta_ms: closest_delta,
             is_hit,
             is_missed,
+            is_audible: click.is_audible,
         });
     }
 
@@ -253,6 +255,7 @@ pub fn build_report(
 
     let by_subdivision = compute_subdivision_stats(&beats);
     let by_bpm_bucket = compute_bpm_buckets(&beats, min_bpm, max_bpm);
+    let audible_stats = compute_audibility_comparison(&beats);
 
     SessionReport {
         id,
@@ -269,7 +272,152 @@ pub fn build_report(
         missed_beats,
         by_subdivision,
         by_bpm_bucket,
+        audible_stats,
         beats,
+    }
+}
+
+fn compute_group_stats(group: &[&BeatResult]) -> GroupTimingStats {
+    let total = group.len();
+    let hits = group.iter().filter(|b| b.is_hit).count();
+    let missed = group.iter().filter(|b| b.is_missed).count();
+    let deltas: Vec<f64> = group.iter().filter_map(|b| b.delta_ms).collect();
+    let (mean_offset_ms, std_dev_ms) = mean_and_std(&deltas);
+    let hit_rate = if total > 0 {
+        (hits as f64) * 100.0 / (total as f64)
+    } else {
+        0.0
+    };
+    GroupTimingStats {
+        total,
+        hits,
+        missed,
+        hit_rate,
+        mean_offset_ms,
+        std_dev_ms,
+    }
+}
+
+fn compute_audibility_comparison(beats: &[BeatResult]) -> Option<AudibilityComparison> {
+    let audible_group: Vec<&BeatResult> = beats.iter().filter(|b| b.is_audible).collect();
+    let silent_group: Vec<&BeatResult> = beats.iter().filter(|b| !b.is_audible).collect();
+    if audible_group.is_empty() || silent_group.is_empty() {
+        return None;
+    }
+    Some(AudibilityComparison {
+        audible: compute_group_stats(&audible_group),
+        silent: compute_group_stats(&silent_group),
+    })
+}
+
+/// Computes aggregate practice analytics across recent sessions (pure deterministic DSP/stats).
+pub fn compute_history_analytics(
+    trend: Vec<SessionTrendPoint>,
+    beats: &[BeatResult],
+) -> HistoryAnalytics {
+    let sessions_analyzed = trend.len();
+    let total_beats = beats.len();
+
+    // 1. Beat-in-bar map (1, 2, 3, 4...)
+    let mut by_beat_in_bar = Vec::new();
+    let max_beat = beats.iter().map(|b| b.beat_in_bar).max().unwrap_or(0);
+    if !beats.is_empty() {
+        for pos in 0..=max_beat.min(7) {
+            let group: Vec<&BeatResult> = beats.iter().filter(|b| b.beat_in_bar == pos).collect();
+            if !group.is_empty() {
+                by_beat_in_bar.push(BeatPositionStats {
+                    beat_in_bar: pos,
+                    stats: compute_group_stats(&group),
+                });
+            }
+        }
+    }
+
+    // 2. Drift inside blocks: bars 1..=2 vs bars 5+
+    let early_group: Vec<&BeatResult> = beats
+        .iter()
+        .filter(|b| b.bar_index >= 1 && b.bar_index <= 2)
+        .collect();
+    let late_group: Vec<&BeatResult> = beats.iter().filter(|b| b.bar_index >= 5).collect();
+    let bar_drift = if early_group.len() >= 4 && late_group.len() >= 4 {
+        Some(BarDriftStats {
+            early_bars: compute_group_stats(&early_group),
+            late_bars: compute_group_stats(&late_group),
+        })
+    } else {
+        None
+    };
+
+    // 3. Audible vs silent comparison across history
+    let audible_stats = compute_audibility_comparison(beats);
+
+    // 4. Weak spot detection: worst subdivision (with >= 8 beats) + its weakest BPM range
+    let mut weak_spot: Option<WeakSpotRecommendation> = None;
+    let mut worst_sub: Option<(Subdivision, GroupTimingStats, Vec<&BeatResult>)> = None;
+
+    for sub in Subdivision::all() {
+        let group: Vec<&BeatResult> = beats.iter().filter(|b| b.subdivision == sub).collect();
+        if group.len() < 8 {
+            continue;
+        }
+        let stats = compute_group_stats(&group);
+        let is_worse = match &worst_sub {
+            None => true,
+            Some((_, prev, _)) => stats.hit_rate < prev.hit_rate,
+        };
+        if is_worse {
+            worst_sub = Some((sub, stats, group));
+        }
+    }
+
+    if let Some((sub, stats, group)) = worst_sub {
+        // Focus on the BPM band of missed/off-beat hits for this subdivision (fallback to all beats)
+        let bad_bpms: Vec<u16> = group.iter().filter(|b| !b.is_hit).map(|b| b.bpm).collect();
+        let src_bpms: Vec<u16> = if bad_bpms.len() >= 3 {
+            bad_bpms
+        } else {
+            group.iter().map(|b| b.bpm).collect()
+        };
+        let lo = src_bpms.iter().copied().min().unwrap_or(80);
+        let hi = src_bpms.iter().copied().max().unwrap_or(120);
+        let sug_min = lo.saturating_sub(5).clamp(40, 240);
+        let sug_max = (hi + 5).clamp(sug_min, 250);
+
+        let dir_hint = match stats.mean_offset_ms {
+            Some(m) if m < -3.0 => format!(", среднее {:.1} мс (спешишь)", m),
+            Some(m) if m > 3.0 => format!(", среднее +{:.1} мс (оттягиваешь)", m),
+            Some(m) => format!(", среднее {:+.1} мс", m),
+            None => String::new(),
+        };
+
+        let summary = format!(
+            "Слабее всего идут {} в районе {}–{} BPM: {:.0}% попаданий{}",
+            sub.label(),
+            sug_min,
+            sug_max,
+            stats.hit_rate,
+            dir_hint
+        );
+
+        weak_spot = Some(WeakSpotRecommendation {
+            subdivision: sub,
+            min_bpm: sug_min,
+            max_bpm: sug_max,
+            hit_rate: stats.hit_rate,
+            mean_offset_ms: stats.mean_offset_ms,
+            sample_count: stats.total,
+            summary,
+        });
+    }
+
+    HistoryAnalytics {
+        sessions_analyzed,
+        total_beats,
+        trend,
+        by_beat_in_bar,
+        bar_drift,
+        audible_stats,
+        weak_spot,
     }
 }
 

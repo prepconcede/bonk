@@ -69,6 +69,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: Bonk ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           files: dist-release/*.dmg
 
   build-windows:
@@ -111,4 +113,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: Bonk ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
           files: dist-release/Bonk-win64.exe
