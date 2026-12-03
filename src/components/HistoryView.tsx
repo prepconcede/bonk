@@ -148,7 +148,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
           {analytics.trend.length >= 2 && (
             <div className="card">
-              <div className="card-title">Динамика точности</div>
+              <div className="card-title" style={{ marginBottom: 4 }}>
+                Динамика точности
+              </div>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10 }}>
+                Как меняется твой % попаданий от сессии к сессии. Ниже красной линии (65%) — BONK.
+              </div>
               <TrendChart analytics={analytics} />
             </div>
           )}
@@ -156,7 +161,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           <div className="grid-2">
             {analytics.byBeatInBar.length > 0 && (
               <div className="card">
-                <div className="card-title">Карта долей такта</div>
+                <div className="card-title" style={{ marginBottom: 4 }}>
+                  Карта долей такта
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10 }}>
+                  На какой доле чаще промахи: минус (−) — спешишь, плюс (+) — оттягиваешь.
+                </div>
                 <table>
                   <thead>
                     <tr>
@@ -181,8 +191,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             )}
 
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div className="card-title" style={{ marginBottom: 0 }}>
-                Стабильность внутри блока и тишины
+              <div>
+                <div className="card-title" style={{ marginBottom: 4 }}>
+                  Дрейф темпа и игра в тишине
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                  Сравнение начала блока (такты 1–2) с концом (5+): если к концу смещение уходит в
+                  минус — ты разгоняешься.
+                </div>
               </div>
               {analytics.barDrift ? (
                 <div className="grid-2" style={{ gap: 10 }}>
@@ -214,29 +230,35 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               )}
 
               {analytics.audibleStats && (
-                <div className="grid-2" style={{ gap: 10 }}>
-                  <div className="kpi-card">
-                    <div className="kpi-label">Слышимый клик</div>
-                    <div
-                      className={`kpi-value ${rateClass(analytics.audibleStats.audible.hitRate)}`}
-                      style={{ fontSize: 20 }}
-                    >
-                      {analytics.audibleStats.audible.hitRate.toFixed(0)}%
-                    </div>
-                    <div className="kpi-sub">
-                      {fmtOffset(analytics.audibleStats.audible.meanOffsetMs)}
-                    </div>
+                <div>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 8 }}>
+                    Насколько ровно держишь пульс, когда клик замолкает (Gap-Click / выключенные
+                    доли):
                   </div>
-                  <div className="kpi-card">
-                    <div className="kpi-label">В тишине</div>
-                    <div
-                      className={`kpi-value ${rateClass(analytics.audibleStats.silent.hitRate)}`}
-                      style={{ fontSize: 20 }}
-                    >
-                      {analytics.audibleStats.silent.hitRate.toFixed(0)}%
+                  <div className="grid-2" style={{ gap: 10 }}>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Слышимый клик</div>
+                      <div
+                        className={`kpi-value ${rateClass(analytics.audibleStats.audible.hitRate)}`}
+                        style={{ fontSize: 20 }}
+                      >
+                        {analytics.audibleStats.audible.hitRate.toFixed(0)}%
+                      </div>
+                      <div className="kpi-sub">
+                        {fmtOffset(analytics.audibleStats.audible.meanOffsetMs)}
+                      </div>
                     </div>
-                    <div className="kpi-sub">
-                      {fmtOffset(analytics.audibleStats.silent.meanOffsetMs)}
+                    <div className="kpi-card">
+                      <div className="kpi-label">В тишине</div>
+                      <div
+                        className={`kpi-value ${rateClass(analytics.audibleStats.silent.hitRate)}`}
+                        style={{ fontSize: 20 }}
+                      >
+                        {analytics.audibleStats.silent.hitRate.toFixed(0)}%
+                      </div>
+                      <div className="kpi-sub">
+                        {fmtOffset(analytics.audibleStats.silent.meanOffsetMs)}
+                      </div>
                     </div>
                   </div>
                 </div>

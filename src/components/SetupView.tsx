@@ -40,24 +40,53 @@ const DURATION_PRESETS = [
   { label: "10 мин", sec: 600 },
 ];
 
-const GAP_CLICK_OPTIONS: { value: GapClickMode; label: string }[] = [
-  { value: "off", label: "Выкл" },
-  { value: "twoOnTwoOff", label: "2 через 2" },
-  { value: "threeOnOneOff", label: "3 через 1" },
-  { value: "random", label: "Случайно" },
+const GAP_CLICK_OPTIONS: { value: GapClickMode; label: string; tip: string }[] = [
+  { value: "off", label: "Выкл", tip: "Клик звучит на всех рабочих тактах без пауз" },
+  {
+    value: "twoOnTwoOff",
+    label: "2 через 2",
+    tip: "2 такта с кликом -> 2 такта тишины (все доли продолжают оцениваться)",
+  },
+  {
+    value: "threeOnOneOff",
+    label: "3 через 1",
+    tip: "3 такта с кликом -> 1 такт тишины для проверки внутреннего пульса",
+  },
+  {
+    value: "random",
+    label: "Случайно",
+    tip: "1-й такт блока всегда с кликом, остальные случайно замолкают (~38%)",
+  },
 ];
 
-const TRAINING_MODE_OPTIONS: { value: TrainingMode; label: string }[] = [
-  { value: "randomBlocks", label: "Случайные блоки" },
-  { value: "pyramid", label: "Пирамида" },
+const TRAINING_MODE_OPTIONS: { value: TrainingMode; label: string; tip: string }[] = [
+  {
+    value: "randomBlocks",
+    label: "Случайные блоки",
+    tip: "Каждый блок случайный BPM и длительность (2 такта привыкания + 4–8 рабочих)",
+  },
+  {
+    value: "pyramid",
+    label: "Пирамида",
+    tip: "Один BPM, выбранные длительности идут вверх-вниз каждые 1/2/4 такта без пауз",
+  },
 ];
 
-const TIMBRE_OPTIONS: { value: ClickTimbre; label: string }[] = [
-  { value: "sine", label: "Синус" },
-  { value: "woodblock", label: "Вудблок" },
-  { value: "rimshot", label: "Римшот" },
-  { value: "hiHat", label: "Хай-хэт" },
+const TIMBRE_OPTIONS: { value: ClickTimbre; label: string; tip: string }[] = [
+  { value: "sine", label: "Синус", tip: "Классический чистый электронный клик" },
+  { value: "woodblock", label: "Вудблок", tip: "Деревянный резонансный клик" },
+  { value: "rimshot", label: "Римшот", tip: "Острый барабанный щелчок по ободу" },
+  { value: "hiHat", label: "Хай-хэт", tip: "Короткий металлический чик хай-хэта" },
 ];
+
+const SUBDIVISION_TIPS: Record<Subdivision, string> = {
+  "1/4": "Четверти — 1 нота на долю клика",
+  "1/8": "Восьмые — 2 ноты на долю клика",
+  "1/8T": "Восьмые триоли — 3 ноты на долю клика",
+  "1/16": "Шестнадцатые — 4 ноты на долю клика",
+  "1/16T": "Шестнадцатые триоли — 6 нот на долю клика",
+  "1/32": "Тридцать вторые — 8 нот на долю клика",
+};
 
 export const SetupView: React.FC<SetupViewProps> = ({
   config,
@@ -285,14 +314,19 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <button
                   key={m.value}
                   type="button"
-                  className={`pill ${config.trainingMode === m.value ? "active" : ""}`}
+                  className={`pill has-tip ${config.trainingMode === m.value ? "active" : ""}`}
                   style={{ fontSize: 13, padding: "7px 12px" }}
+                  data-tip={m.tip}
+                  title={m.tip}
                   onClick={() => onChangeConfig({ ...config, trainingMode: m.value })}
                 >
                   {m.label}
                 </button>
               ))}
             </div>
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>
+              {TRAINING_MODE_OPTIONS.find((m) => m.value === config.trainingMode)?.tip}
+            </span>
             {config.trainingMode === "pyramid" && (
               <div className="row" style={{ marginTop: 4, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 11, color: "var(--muted)" }}>
@@ -324,7 +358,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <button
                   key={sub}
                   type="button"
-                  className={`pill ${config.subdivisions.includes(sub) ? "active" : ""}`}
+                  className={`pill has-tip ${config.subdivisions.includes(sub) ? "active" : ""}`}
+                  data-tip={SUBDIVISION_TIPS[sub]}
+                  title={SUBDIVISION_TIPS[sub]}
                   onClick={() => toggleSubdivision(sub)}
                 >
                   {sub}
@@ -340,14 +376,19 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <button
                   key={g.value}
                   type="button"
-                  className={`pill ${config.gapClick === g.value ? "active" : ""}`}
+                  className={`pill has-tip ${config.gapClick === g.value ? "active" : ""}`}
                   style={{ fontSize: 12, padding: "6px 11px" }}
+                  data-tip={g.tip}
+                  title={g.tip}
                   onClick={() => onChangeConfig({ ...config, gapClick: g.value })}
                 >
                   {g.label}
                 </button>
               ))}
             </div>
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>
+              {GAP_CLICK_OPTIONS.find((g) => g.value === config.gapClick)?.tip}
+            </span>
           </div>
 
           <div className="field">
@@ -457,8 +498,10 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 <button
                   key={t.value}
                   type="button"
-                  className={`pill ${config.clickTimbre === t.value ? "active" : ""}`}
+                  className={`pill has-tip ${config.clickTimbre === t.value ? "active" : ""}`}
                   style={{ fontSize: 12, padding: "6px 11px" }}
+                  data-tip={t.tip}
+                  title={t.tip}
                   onClick={(e) => {
                     e.currentTarget.blur();
                     onChangeConfig({ ...config, clickTimbre: t.value });
