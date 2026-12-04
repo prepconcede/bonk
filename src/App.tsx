@@ -139,6 +139,7 @@ export const App: React.FC = () => {
   const [selectedOutput, setSelectedOutput] = useState<string>(initialAudio.output);
   const [channelIndex, setChannelIndex] = useState<number>(initialAudio.channel);
   const [latencyMs, setLatencyMs] = useState<number>(0);
+  const [isCalibrated, setIsCalibrated] = useState<boolean>(false);
   const [inputLevel, setInputLevel] = useState<number>(0);
   const [showCalibration, setShowCalibration] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -296,11 +297,19 @@ export const App: React.FC = () => {
   // Load saved latency whenever input/output pair changes
   useEffect(() => {
     if (!selectedInput || !selectedOutput) return;
-    invoke<number>("get_calibration", {
+    invoke<number | null>("get_calibration", {
       inputDevice: selectedInput,
       outputDevice: selectedOutput,
     })
-      .then((val) => setLatencyMs(val))
+      .then((val) => {
+        if (val === null) {
+          setLatencyMs(0);
+          setIsCalibrated(false);
+        } else {
+          setLatencyMs(val);
+          setIsCalibrated(true);
+        }
+      })
       .catch(() => {});
   }, [selectedInput, selectedOutput]);
 
@@ -583,6 +592,7 @@ export const App: React.FC = () => {
           selectedOutput={selectedOutput}
           channelIndex={channelIndex}
           latencyMs={latencyMs}
+          isCalibrated={isCalibrated}
           inputLevel={inputLevel}
           error={error}
           onOpenCalibration={() => setShowCalibration(true)}
@@ -651,6 +661,7 @@ export const App: React.FC = () => {
           selectedOutput={selectedOutput}
           channelIndex={channelIndex}
           latencyMs={latencyMs}
+          isCalibrated={isCalibrated}
           inputLevel={inputLevel}
           reminder={reminder}
           onSelectInput={(name) => {
@@ -717,7 +728,10 @@ export const App: React.FC = () => {
           outputDevice={selectedOutput}
           channelIndex={channelIndex}
           currentLatencyMs={latencyMs}
-          onSave={(val) => setLatencyMs(val)}
+          onSave={(val) => {
+            setLatencyMs(val);
+            setIsCalibrated(true);
+          }}
           onClose={() => setShowCalibration(false)}
         />
       )}

@@ -313,33 +313,55 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="row-between">
-        <div>
-          <div className="row" style={{ gap: 8 }}>
-            <h2 style={{ fontSize: 18 }}>
-              {isPractice
-                ? "Итоги спокойной практики"
-                : isAdaptive
-                ? "Итоги адаптивной сессии"
-                : isRamp
-                ? "Итоги рамп-сессии"
-                : "Итоги тренировки"}
-            </h2>
-            <span className={`mode-badge mode-${report.trainingMode}`}>
-              {trainingModeLabel(report.trainingMode)}
-            </span>
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="row-between" style={{ gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ minWidth: 0 }}>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <h2 style={{ fontSize: 18, margin: 0, whiteSpace: "nowrap" }}>
+                {isPractice
+                  ? "Итоги спокойной практики"
+                  : isAdaptive
+                  ? "Итоги адаптивной сессии"
+                  : isRamp
+                  ? "Итоги рамп-сессии"
+                  : "Итоги тренировки"}
+              </h2>
+              <span className={`mode-badge mode-${report.trainingMode}`}>
+                {trainingModeLabel(report.trainingMode)}
+              </span>
+            </div>
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
+              {bpmLabel} · {Math.round(report.durationSec)} сек · допуск ±{report.toleranceMs} мс
+            </div>
           </div>
-          <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-            {bpmLabel} · {Math.round(report.durationSec)} сек · допуск ±{report.toleranceMs} мс
+          <div className="row" style={{ gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ whiteSpace: "nowrap" }}
+              onClick={onRepeatSession}
+            >
+              Повторить <span className="kbd">R</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ whiteSpace: "nowrap" }}
+              onClick={onNewSession}
+            >
+              Новая тренировка
+            </button>
           </div>
         </div>
-        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          {hasSubdivisions && (
-            <div className="pill-group" style={{ gap: 4 }}>
+
+        {hasSubdivisions && (
+          <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <span style={{ fontSize: 12, color: "var(--muted)" }}>Показать в отчёте:</span>
+            <div className="pill-group" style={{ gap: 6 }}>
               <button
                 type="button"
                 className={`pill ${!onlyDownbeats ? "active" : ""}`}
-                style={{ padding: "5px 10px", fontSize: 12 }}
+                style={{ padding: "5px 11px", fontSize: 12 }}
                 onClick={() => handleToggleOnlyDownbeats(false)}
               >
                 Все ноты ({fullReport.beats.length})
@@ -347,20 +369,14 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               <button
                 type="button"
                 className={`pill ${onlyDownbeats ? "active" : ""}`}
-                style={{ padding: "5px 10px", fontSize: 12 }}
+                style={{ padding: "5px 11px", fontSize: 12 }}
                 onClick={() => handleToggleOnlyDownbeats(true)}
               >
                 Только доли ({fullReport.beats.filter((b) => (b.subIndex ?? 0) === 0).length})
               </button>
             </div>
-          )}
-          <button type="button" className="btn btn-secondary" onClick={onRepeatSession}>
-            Повторить <span className="kbd">R</span>
-          </button>
-          <button type="button" className="btn btn-primary" onClick={onNewSession}>
-            Новая тренировка
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       <BonkMascot
@@ -601,13 +617,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         const offbeats = fullReport.beats.filter((b) => (b.subIndex ?? 0) > 0);
         const evenStrokes = fullReport.beats.filter((b) => ((b.subIndex ?? 0) % 2) === 0);
         const oddStrokes = fullReport.beats.filter((b) => ((b.subIndex ?? 0) % 2) === 1);
+        const hasTriplets = fullReport.beats.some((b) => b.subdivision.endsWith("T"));
         const groups = [
           { label: "Сильные доли (в клик)", stats: summarizeBeatGroup(downbeats) },
           { label: "Слабые ноты (сабдивижены)", stats: summarizeBeatGroup(offbeats) },
           ...(oddStrokes.length > 0
             ? [
-                { label: "Чётные удары (downstroke)", stats: summarizeBeatGroup(evenStrokes) },
-                { label: "Нечётные удары (upstroke)", stats: summarizeBeatGroup(oddStrokes) },
+                {
+                  label: hasTriplets ? "Чётные позиции в доле" : "Чётные удары (downstroke)",
+                  stats: summarizeBeatGroup(evenStrokes),
+                },
+                {
+                  label: hasTriplets ? "Нечётные позиции в доле" : "Нечётные удары (upstroke)",
+                  stats: summarizeBeatGroup(oddStrokes),
+                },
               ]
             : []),
         ];

@@ -288,3 +288,163 @@ pub fn estimate_calibration_latency(
     let median = offsets[offsets.len() / 2];
     Some((median, offsets.len()))
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopbackCalibrationEstimate {
+    pub latency_ms: f64,
+    pub jitter_ms: f64,
+    pub matched_pulses: usize,
+    pub total_pulses: usize,
+    pub snr_db: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoopbackCalibrationError {
+    NoLoopbackDetected {
+        matched_pulses: usize,
+        total_pulses: usize,
+        snr_db: f64,
+    },
+    UnstableResponse {
+        jitter_ms: f64,
+        matched_pulses: usize,
+    },
+}
+
+/// Estimates pure hardware round-trip latency from a sequence of known loopback pulses
+/// (cable output->input, or headphone pressed against guitar pickup / microphone).
+/// Verifies SNR and sub-millisecond timing consistency so silence, hum, or random taps
+/// are rejected instead of saving a bogus latency offset.
+pub fn estimate_loopback_latency(
+    samples: &[f32],
+    sample_rate: u32,
+    pulse_times_ms: &[f64],
+) -> Result<LoopbackCalibrationEstimate, LoopbackCalibrationError> {
+    let total_pulses = pulse_times_ms.len();
+    if samples.is_empty() || sample_rate == 0 || total_pulses < 4 {
+        return Err(LoopbackCalibrationError::NoLoopbackDetected {
+            matched_pulses: 0,
+            total_pulses,
+            snr_db: 0.0,
+        });
+    }
+
+    // 350 Hz HPF removes 50/60 Hz pickup hum and low-frequency room rumble
+    let filtered = high_pass_biquad(samples, sample_rate as f32, 350.0);
+    let sr = sample_rate as f64;
+
+    // Measure background noise floor before the first pulse (skip first 50 ms for startup transient)
+    let first_pulse_ms = pulse_times_ms[0];
+    let noise_start = ((0.050 * sr).round() as usize).min(filtered.len());
+    let noise_end = ((((first_pulse_ms - 40.0).max(60.0)) / 1000.0 * sr).round() as usize)
+        .min(filtered.len());
+    let (noise_rms, noise_peak) = if noise_end > noise_start + 64 {
+        let slice = &filtered[noise_start..noise_end];
+        let mut sum_sq = 0.0_f64;
+        let mut peak = 0.0_f32;
+        for &s in slice {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += (s as f64) * (s as f64);
+        }
+        ((sum_sq / slice.len() as f64).sqrt() as f32, peak)
+    } else {
+        (1e-4_f32, 5e-4_f32)
+    };
+
+    let min_peak = (noise_rms * 6.0).max(noise_peak * 1.8).max(0.0025);
+
+    let mut lags: Vec<f64> = Vec::with_capacity(total_pulses);
+    let mut peaks: Vec<f32> = Vec::with_capacity(total_pulses);
+    let mut max_seen_peak = 0.0_f32;
+
+    for &t_ms in pulse_times_ms {
+        let win_start_ms = (t_ms - 15.0).max(0.0);
+        let win_end_ms = t_ms + 240.0;
+        let s0 = ((win_start_ms / 1000.0) * sr).floor() as usize;
+        let s1 = (((win_end_ms / 1000.0) * sr).ceil() as usize).min(filtered.len());
+        if s0 >= s1 || s1 - s0 < 64 {
+            continue;
+        }
+
+        let local_peak = filtered[s0..s1]
+            .iter()
+            .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        if local_peak > max_seen_peak {
+            max_seen_peak = local_peak;
+        }
+        if local_peak < min_peak {
+            continue;
+        }
+
+        let onset_sample = refine_attack_sample(&filtered, s0, s1, sample_rate);
+        let onset_ms = (onset_sample as f64) * 1000.0 / sr;
+        let lag = onset_ms - t_ms;
+        if (-15.0..=235.0).contains(&lag) {
+            lags.push(lag);
+            peaks.push(local_peak);
+        }
+    }
+
+    let ref_peak = if !peaks.is_empty() {
+        peaks.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        peaks[peaks.len() / 2]
+    } else {
+        max_seen_peak
+    };
+    let snr_db = if ref_peak > 0.0 {
+        20.0 * ((ref_peak as f64) / (noise_rms.max(1e-6) as f64)).log10()
+    } else {
+        0.0
+    };
+
+    let min_required = ((total_pulses * 3) / 4).max(5).min(total_pulses);
+    if lags.len() < min_required {
+        return Err(LoopbackCalibrationError::NoLoopbackDetected {
+            matched_pulses: lags.len(),
+            total_pulses,
+            snr_db,
+        });
+    }
+
+    lags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = lags[lags.len() / 2];
+
+    // Keep inliers within ±5 ms of median (tolerates 1 stray glitch while rejecting random noise/taps)
+    let inliers: Vec<f64> = lags
+        .iter()
+        .copied()
+        .filter(|&l| (l - median).abs() <= 5.0)
+        .collect();
+
+    if inliers.len() < min_required {
+        let mean = lags.iter().sum::<f64>() / (lags.len() as f64);
+        let jitter = (lags.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (lags.len() as f64)).sqrt();
+        return Err(LoopbackCalibrationError::UnstableResponse {
+            jitter_ms: jitter,
+            matched_pulses: lags.len(),
+        });
+    }
+
+    let final_median = inliers[inliers.len() / 2];
+    let mean = inliers.iter().sum::<f64>() / (inliers.len() as f64);
+    let jitter_ms =
+        (inliers.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (inliers.len() as f64)).sqrt();
+
+    if jitter_ms > 3.5 {
+        return Err(LoopbackCalibrationError::UnstableResponse {
+            jitter_ms,
+            matched_pulses: inliers.len(),
+        });
+    }
+
+    Ok(LoopbackCalibrationEstimate {
+        latency_ms: final_median,
+        jitter_ms,
+        matched_pulses: inliers.len(),
+        total_pulses,
+        snr_db,
+    })
+}

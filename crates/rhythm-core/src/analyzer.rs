@@ -14,10 +14,23 @@ pub fn analyze_session(
     played_until_ms: Option<f64>,
     started_at: String,
 ) -> SessionReport {
+    let min_sub_ms = plan
+        .clicks
+        .iter()
+        .filter(|c| c.is_scored_downbeat)
+        .map(|c| c.subdivision.note_duration_ms(c.bpm))
+        .fold(f64::INFINITY, f64::min);
+    let base_ioi: f64 = if plan.config.score_subdivisions { 20.0 } else { 25.0 };
+    let min_ioi_ms = if min_sub_ms.is_finite() {
+        base_ioi.min(min_sub_ms * 0.45).max(8.0)
+    } else {
+        base_ioi
+    };
+
     let cfg = TransientDetectorConfig {
         noise_floor_db: plan.config.noise_floor_db.clamp(-72.0, -18.0),
         threshold_multiplier: plan.config.detector_sensitivity.clamp(1.1, 4.0),
-        min_ioi_ms: if plan.config.score_subdivisions { 20.0 } else { 25.0 },
+        min_ioi_ms,
         decay_mask_scale: if plan.config.score_subdivisions { 0.16 } else { 0.32 },
         ..TransientDetectorConfig::default()
     };
@@ -149,21 +162,17 @@ pub fn analyze_with_detected_onsets(
 
         let beat_ms = (60_000.0 / (click.bpm.max(1) as f64)) * beat_unit_scale;
         let sub_ms = click.subdivision.note_duration_ms(click.bpm).min(beat_ms);
-        let sub_count: u8 = if score_subs && sub_ms < beat_ms - 0.5 {
+        let grid_sub_count: u8 = if sub_ms < beat_ms - 0.5 {
             (((beat_ms - 0.5) / sub_ms).floor() as u8).saturating_add(1)
         } else {
             1
         };
 
-        // Protected search radius: never wider than 45% of the active subdivision interval.
-        // When scoring all subdivisions, keep strictly <= 0.45 * sub_ms so adjacent windows never overlap.
-        let search_radius_ms = if sub_count > 1 {
-            (0.45 * sub_ms).min(100.0).max(5.0)
-        } else {
-            (0.45 * sub_ms).min(100.0).max(tolerance + 5.0)
-        };
+        // Protected search radius: strictly <= 45% of the active subdivision interval (max 100 ms)
+        // so adjacent subdivision windows never overlap and neighboring notes cannot hijack downbeats.
+        let search_radius_ms = (0.45 * sub_ms).min(100.0).max(5.0);
 
-        for sub_idx in 0..sub_count {
+        for sub_idx in 0..grid_sub_count {
             let target_ms = click.time_ms + (sub_idx as f64) * sub_ms;
             if target_ms > max_time {
                 break;
@@ -174,7 +183,7 @@ pub fn analyze_with_detected_onsets(
             // (< 25% of the real pick attack) cannot hijack the beat score.
             let mut max_strength = 0.0_f32;
             for (oi, onset) in onsets.iter().enumerate() {
-                if score_subs && used_onsets[oi] {
+                if used_onsets[oi] {
                     continue;
                 }
                 if (onset.time_ms - expected_audio_ms).abs() <= search_radius_ms {
@@ -190,7 +199,7 @@ pub fn analyze_with_detected_onsets(
             let mut closest_detected: Option<f64> = None;
 
             for (oi, onset) in onsets.iter().enumerate() {
-                if score_subs && used_onsets[oi] {
+                if used_onsets[oi] {
                     continue;
                 }
                 let delta = onset.time_ms - expected_audio_ms;
@@ -208,9 +217,11 @@ pub fn analyze_with_detected_onsets(
             }
 
             if let Some(oi) = closest_idx {
-                if score_subs {
-                    used_onsets[oi] = true;
-                }
+                used_onsets[oi] = true;
+            }
+
+            if !score_subs && sub_idx > 0 {
+                continue;
             }
 
             let is_missed = closest_delta.is_none();

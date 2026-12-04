@@ -124,7 +124,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_calibration(&self, input_device: &str, output_device: &str) -> Result<f64, String> {
+    pub fn get_calibration(
+        &self,
+        input_device: &str,
+        output_device: &str,
+    ) -> Result<Option<f64>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
@@ -133,8 +137,8 @@ impl Database {
             .map_err(|e| e.to_string())?;
         let result: Result<f64, _> = stmt.query_row(params![input_device, output_device], |r| r.get(0));
         match result {
-            Ok(val) => Ok(val),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0.0),
+            Ok(val) => Ok(Some(val)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }

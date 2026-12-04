@@ -234,6 +234,14 @@ export interface CalibrationResult {
   matchedTaps: number;
 }
 
+export interface LoopbackCalibrationResult {
+  latencyMs: number;
+  jitterMs: number;
+  matchedPulses: number;
+  totalPulses: number;
+  snrDb: number;
+}
+
 export interface SessionTrendPoint {
   sessionId: number;
   startedAt: string;

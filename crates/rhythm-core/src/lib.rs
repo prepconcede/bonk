@@ -21,7 +21,10 @@ pub use live::{
 pub use metronome::{ClickLevel, ClickSynthesizer, LiveMetronome};
 pub use models::*;
 pub use scheduler::generate_session_plan;
-pub use transient::{detect_onsets, estimate_calibration_latency, DetectedOnset, TransientDetectorConfig};
+pub use transient::{
+    detect_onsets, estimate_calibration_latency, estimate_loopback_latency, DetectedOnset,
+    LoopbackCalibrationError, LoopbackCalibrationEstimate, TransientDetectorConfig,
+};
 
 #[cfg(test)]
 mod tests {
@@ -531,6 +534,7 @@ mod tests {
             &audio,
             sr,
             &click,
+            4,
             latency,
             10.0,
             TransientDetectorConfig::default(),
@@ -1191,5 +1195,194 @@ mod tests {
                 "timbre {timbre:?}: max spread too high ({max_spread:.3} ms), deltas={deltas:?}"
             );
         }
+    }
+
+    #[test]
+    fn live_and_final_agree_on_7_8_beat_unit_search_radius() {
+        let sr = 48_000;
+        let latency = 20.0;
+        // 7/8 at 180 BPM: beat_ms = (60000/180)*0.5 = 166.67 ms, search_radius = 0.45 * 166.67 = 75.0 ms
+        // An attack at +87 ms is outside 75 ms -> BOTH live and final must mark it as missed.
+        let target_ms = 1000.0;
+        let audio = make_pick_attack_signal(sr, 2.0, &[target_ms + latency + 87.0]);
+        let click = ClickEvent {
+            time_ms: target_ms,
+            active_elapsed_ms: 1000.0,
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            is_count_in: false,
+            is_accent: true,
+            is_audible: true,
+            is_scored_downbeat: true,
+            bpm: 180,
+            subdivision: Subdivision::Quarter,
+        };
+        let live_res = score_live_beat(
+            &audio,
+            sr,
+            &click,
+            8,
+            latency,
+            10.0,
+            TransientDetectorConfig::default(),
+        );
+        assert!(live_res.is_missed, "expected live miss in 7/8 at +87ms, got {:?}", live_res);
+
+        let plan = SessionPlan {
+            config: SessionConfig {
+                min_bpm: 180,
+                max_bpm: 180,
+                duration_sec: 10,
+                subdivisions: vec![Subdivision::Quarter],
+                tolerance_ms: 10.0,
+                beats_per_bar: 7,
+                beat_unit: 8,
+                active_click_beats: Some(vec![0, 1, 2, 3, 4, 5, 6]),
+                min_active_bars: 1,
+                max_active_bars: 1,
+                noise_floor_db: -48.0,
+                detector_sensitivity: 1.8,
+                gap_click: GapClickMode::Off,
+                training_mode: TrainingMode::RandomBlocks,
+                pyramid_bars_per_step: 2,
+                click_timbre: ClickTimbre::Sine,
+                start_bpm: None,
+                adaptive_step_bpm: 5,
+                adaptive_eval_bars: 2,
+                adaptive_down_threshold: 60.0,
+                adaptive_up_threshold: 85.0,
+                show_live_feedback: true,
+                ramp_end_bpm: None,
+                ramp_step_bpm: 5,
+                ramp_every_bars: 4,
+                adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+                click_subdivisions: false,
+                score_subdivisions: false,
+            },
+            blocks: vec![],
+            clicks: vec![click],
+            total_duration_ms: 1500.0,
+            active_duration_ms: 1500.0,
+        };
+        let report = analyze_session(&plan, &audio, sr, latency, None, "2026-12-04T00:00:00Z".into());
+        assert_eq!(report.total_beats, 1);
+        assert_eq!(report.missed_beats, 1);
+    }
+
+    #[test]
+    fn adaptive_min_ioi_detects_fast_subdivisions() {
+        let sr = 48_000;
+        let latency = 15.0;
+        // 260 BPM 1/32T -> 19.23 ms between notes (below legacy fixed 20 ms min_ioi_ms)
+        let bpm = 260u16;
+        let sub_ms = Subdivision::ThirtySecondTriplet.note_duration_ms(bpm);
+        let beat_ms = 60_000.0 / (bpm as f64);
+        let mut clicks = Vec::new();
+        let mut onset_times = Vec::new();
+        for b in 0..4u8 {
+            let t = 500.0 + (b as f64) * beat_ms;
+            clicks.push(ClickEvent {
+                time_ms: t,
+                active_elapsed_ms: (b as f64) * beat_ms,
+                block_index: 0,
+                bar_index: 1,
+                beat_in_bar: b,
+                is_count_in: false,
+                is_accent: b == 0,
+                is_audible: true,
+                is_scored_downbeat: true,
+                bpm,
+                subdivision: Subdivision::ThirtySecondTriplet,
+            });
+            for s in 0..12u8 {
+                onset_times.push(t + (s as f64) * sub_ms + latency);
+            }
+        }
+        let audio = make_pick_attack_signal(sr, 2.5, &onset_times);
+        let plan = SessionPlan {
+            config: SessionConfig {
+                min_bpm: bpm,
+                max_bpm: bpm,
+                duration_sec: 10,
+                subdivisions: vec![Subdivision::ThirtySecondTriplet],
+                tolerance_ms: 10.0,
+                beats_per_bar: 4,
+                beat_unit: 4,
+                active_click_beats: Some(vec![0, 1, 2, 3]),
+                min_active_bars: 1,
+                max_active_bars: 1,
+                noise_floor_db: -48.0,
+                detector_sensitivity: 1.8,
+                gap_click: GapClickMode::Off,
+                training_mode: TrainingMode::RandomBlocks,
+                pyramid_bars_per_step: 2,
+                click_timbre: ClickTimbre::Sine,
+                start_bpm: None,
+                adaptive_step_bpm: 5,
+                adaptive_eval_bars: 2,
+                adaptive_down_threshold: 60.0,
+                adaptive_up_threshold: 85.0,
+                show_live_feedback: true,
+                ramp_end_bpm: None,
+                ramp_step_bpm: 5,
+                ramp_every_bars: 4,
+                adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+                click_subdivisions: false,
+                score_subdivisions: true,
+            },
+            blocks: vec![],
+            clicks,
+            total_duration_ms: 2000.0,
+            active_duration_ms: 2000.0,
+        };
+        let report = analyze_session(&plan, &audio, sr, latency, None, "2026-12-04T00:00:00Z".into());
+        assert_eq!(report.total_beats, 48);
+        assert!(
+            report.hits >= 44,
+            "expected almost all 48 fast 1/32T attacks detected, got {}/{}",
+            report.hits,
+            report.total_beats
+        );
+    }
+
+    #[test]
+    fn loopback_calibration_measures_exact_hardware_delay() {
+        let sr = 48_000;
+        let true_rtl = 27.4;
+        let pulses: Vec<f64> = (0..8).map(|i| 450.0 + (i as f64) * 380.0).collect();
+        let arrived: Vec<f64> = pulses.iter().map(|&t| t + true_rtl).collect();
+        let audio = make_pick_attack_signal(sr, 4.0, &arrived);
+
+        let est = estimate_loopback_latency(&audio, sr, &pulses).expect("expected valid loopback");
+        assert_eq!(est.matched_pulses, 8);
+        assert!(
+            (est.latency_ms - true_rtl).abs() < 1.0,
+            "expected ~{true_rtl} ms, got {:.2} ms",
+            est.latency_ms
+        );
+        assert!(est.jitter_ms < 0.5, "jitter too high: {:.2} ms", est.jitter_ms);
+        assert!(est.snr_db > 15.0, "expected high SNR, got {:.1} dB", est.snr_db);
+    }
+
+    #[test]
+    fn loopback_calibration_rejects_silence_and_unstable_taps() {
+        let sr = 48_000;
+        let pulses: Vec<f64> = (0..8).map(|i| 450.0 + (i as f64) * 380.0).collect();
+
+        // 1. Pure silence -> NoLoopbackDetected
+        let silence = vec![0.0_f32; sr as usize * 4];
+        let err = estimate_loopback_latency(&silence, sr, &pulses).unwrap_err();
+        assert!(matches!(err, LoopbackCalibrationError::NoLoopbackDetected { .. }));
+
+        // 2. Wildly inconsistent offsets (like random noise or sloppy manual tapping) -> UnstableResponse
+        let jittered: Vec<f64> = pulses
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| t + 20.0 + if i % 2 == 0 { -18.0 } else { 22.0 })
+            .collect();
+        let noisy_audio = make_pick_attack_signal(sr, 4.0, &jittered);
+        let err2 = estimate_loopback_latency(&noisy_audio, sr, &pulses).unwrap_err();
+        assert!(matches!(err2, LoopbackCalibrationError::UnstableResponse { .. }));
     }
 }

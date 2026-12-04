@@ -23,6 +23,7 @@ interface SettingsViewProps {
   selectedOutput: string;
   channelIndex: number;
   latencyMs: number;
+  isCalibrated: boolean;
   inputLevel: number;
   reminder: ReminderSettings;
   onSelectInput: (name: string) => void;
@@ -43,6 +44,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   selectedOutput,
   channelIndex,
   latencyMs,
+  isCalibrated,
   inputLevel,
   reminder,
   onSelectInput,
@@ -179,7 +181,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div>
               <div style={{ fontSize: 12, color: "var(--muted)" }}>Компенсация задержки</div>
               <div className="mono" style={{ fontSize: 15, marginTop: 2 }}>
-                {latencyMs.toFixed(1)} мс
+                {isCalibrated ? (
+                  `${latencyMs.toFixed(1)} мс`
+                ) : (
+                  <span style={{ color: "#fbbf24", fontSize: 13 }}>
+                    не откалибровано (0.0 мс)
+                  </span>
+                )}
               </div>
             </div>
             <button type="button" className="btn btn-secondary" onClick={onOpenCalibration}>

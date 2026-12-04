@@ -7,10 +7,10 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
 use rhythm_core::{
-    analyze_session, estimate_calibration_latency, score_live_beat, score_live_subdivisions,
-    AdaptiveDecision, AdaptiveTempoController, BlockPlan, ClickEvent, ClickSynthesizer,
-    ClickTimbre, LiveMetronome, RampController, SessionConfig, SessionPlan, SessionReport,
-    Subdivision, TrainingMode, TransientDetectorConfig,
+    analyze_session, estimate_calibration_latency, estimate_loopback_latency, score_live_beat,
+    score_live_subdivisions, AdaptiveDecision, AdaptiveTempoController, BlockPlan, ClickEvent,
+    ClickSynthesizer, ClickTimbre, LiveMetronome, LoopbackCalibrationError, RampController,
+    SessionConfig, SessionPlan, SessionReport, Subdivision, TrainingMode, TransientDetectorConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -138,6 +138,16 @@ pub struct CalibrationResult {
     pub matched_taps: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackCalibrationResult {
+    pub latency_ms: f64,
+    pub jitter_ms: f64,
+    pub matched_pulses: usize,
+    pub total_pulses: usize,
+    pub snr_db: f64,
+}
+
 pub fn list_audio_devices() -> Result<AudioDevicesInfo, String> {
     let host = cpal::default_host();
 
@@ -225,7 +235,10 @@ where
     let ch = channel_index.min(channels.saturating_sub(1));
     let config: StreamConfig = supported.into();
 
-    let err_fn = |err| eprintln!("Input stream error: {err}");
+    let err_fn = |err| {
+        eprintln!("Input stream error: {err}");
+        logger::log_error(&format!("Input stream error: {err}"));
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => {
@@ -323,7 +336,10 @@ where
     let channels = supported.channels() as usize;
     let config: StreamConfig = supported.into();
 
-    let err_fn = |err| eprintln!("Output stream error: {err}");
+    let err_fn = |err| {
+        eprintln!("Output stream error: {err}");
+        logger::log_error(&format!("Output stream error: {err}"));
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => {
@@ -561,6 +577,133 @@ pub fn run_calibration_blocking(
     })
 }
 
+/// Runs an 8-pulse hardware loopback calibration (cable output->input, or headphone pressed
+/// against guitar pickup / microphone). Verifies that a real, stable loopback signal exists
+/// before returning the pure hardware round-trip latency.
+pub fn run_loopback_calibration_blocking(
+    input_name: Option<String>,
+    output_name: Option<String>,
+    channel_index: usize,
+    app: AppHandle,
+) -> Result<LoopbackCalibrationResult, String> {
+    let pulse_count = 8usize;
+    let first_pulse_ms = 450.0;
+    let step_ms = 380.0;
+    let mut clicks = Vec::with_capacity(pulse_count);
+    let mut pulse_times_ms = Vec::with_capacity(pulse_count);
+
+    for i in 0..pulse_count {
+        let t = first_pulse_ms + (i as f64) * step_ms;
+        pulse_times_ms.push(t);
+        clicks.push(ClickEvent {
+            time_ms: t,
+            active_elapsed_ms: 0.0,
+            block_index: 0,
+            bar_index: 0,
+            beat_in_bar: 0,
+            is_count_in: true, // Sharp 1800 Hz sine pulse — cuts through pickup/mic/cable cleanly
+            is_accent: true,
+            is_audible: true,
+            is_scored_downbeat: false,
+            bpm: 120,
+            subdivision: Subdivision::Quarter,
+        });
+    }
+    let total_ms = first_pulse_ms + (pulse_count as f64) * step_ms + 300.0;
+
+    let in_dev = find_input_device(input_name.as_deref())?;
+    let out_dev = find_output_device(output_name.as_deref())?;
+
+    let in_ts = Arc::new(Mutex::new(None));
+    let out_ts = Arc::new(Mutex::new(None));
+
+    let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
+    let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, Some(Arc::clone(&in_ts)), move |mono| {
+        let _ = rec_tx.send(mono.to_vec());
+    })?;
+
+    let out_sr = out_dev
+        .default_output_config()
+        .map_err(|e| e.to_string())?
+        .sample_rate()
+        .0;
+
+    let mut synth = ClickSynthesizer::from_clicks_with_timbre(&clicks, total_ms, out_sr, ClickTimbre::Sine);
+    let finished = Arc::new(AtomicBool::new(false));
+    let fin_clone = Arc::clone(&finished);
+    let (beat_tx, beat_rx) = mpsc::channel::<usize>();
+
+    let app_clone = app.clone();
+    let beat_thread = thread::spawn(move || {
+        while let Ok(pulse_num) = beat_rx.recv() {
+            let _ = app_clone.emit("calibration:beat", pulse_num);
+        }
+    });
+
+    let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
+        let (s, triggered) = synth.next_sample();
+        if let Some(idx) = triggered {
+            let _ = beat_tx.send(idx + 1);
+        }
+        if synth.is_finished() {
+            fin_clone.store(true, Ordering::Relaxed);
+        }
+        s
+    })?;
+
+    in_stream.play().map_err(|e| e.to_string())?;
+    out_stream.play().map_err(|e| e.to_string())?;
+
+    let mut samples = Vec::<f32>::with_capacity((in_sr as usize) * 5);
+    while !finished.load(Ordering::Relaxed) {
+        while let Ok(chunk) = rec_rx.try_recv() {
+            samples.extend_from_slice(&chunk);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    drop(out_stream);
+    thread::sleep(Duration::from_millis(160));
+    drop(in_stream);
+    while let Ok(chunk) = rec_rx.try_recv() {
+        samples.extend_from_slice(&chunk);
+    }
+    let _ = beat_thread.join();
+
+    let est = estimate_loopback_latency(&samples, in_sr, &pulse_times_ms).map_err(|err| match err {
+        LoopbackCalibrationError::NoLoopbackDetected {
+            matched_pulses,
+            total_pulses,
+            snr_db,
+        } => format!(
+            "Loopback не обнаружен (поймано {matched_pulses} из {total_pulses} импульсов, сигнал/шум {snr_db:.1} дБ). Проверь: приложен ли наушник вплотную к звукоснимателю/микрофону, прибавлена ли громкость выхода и гейн входа, либо подключён ли loopback-кабель."
+        ),
+        LoopbackCalibrationError::UnstableResponse {
+            jitter_ms,
+            matched_pulses,
+        } => format!(
+            "Слишком большой разброс отклика (±{jitter_ms:.1} мс по {matched_pulses} импульсам) — это не похоже на чистый loopback. Держи наушник неподвижно у датчика/микрофона и не задевай струны во время теста."
+        ),
+    })?;
+
+    let stream_offset_ms = compute_stream_start_offset_ms(
+        in_ts.lock().ok().and_then(|g| *g),
+        out_ts.lock().ok().and_then(|g| *g),
+    );
+    let latency_ms = est.latency_ms - stream_offset_ms;
+    logger::log_info(&format!(
+        "loopback_calibration: raw={:.2}ms, stream_offset={stream_offset_ms:.2}ms, residual={latency_ms:.2}ms, jitter={:.2}ms, snr={:.1}dB, matched={}/{}",
+        est.latency_ms, est.jitter_ms, est.snr_db, est.matched_pulses, est.total_pulses
+    ));
+
+    Ok(LoopbackCalibrationResult {
+        latency_ms: (latency_ms * 10.0).round() / 10.0,
+        jitter_ms: (est.jitter_ms * 100.0).round() / 100.0,
+        matched_pulses: est.matched_pulses,
+        total_pulses: est.total_pulses,
+        snr_db: (est.snr_db * 10.0).round() / 10.0,
+    })
+}
+
 /// Spawns the full training session on a dedicated audio thread, emitting live ticks and final report.
 pub fn spawn_training_session(
     plan: SessionPlan,
@@ -736,10 +879,22 @@ pub fn spawn_training_session(
         let score_subs = plan.config.score_subdivisions;
         let beat_unit = plan.config.beat_unit;
         let beat_unit_scale = 4.0 / (if beat_unit == 8 { 8.0 } else { 4.0 });
+        let min_sub_ms = plan
+            .clicks
+            .iter()
+            .filter(|c| c.is_scored_downbeat)
+            .map(|c| c.subdivision.note_duration_ms(c.bpm))
+            .fold(f64::INFINITY, f64::min);
+        let base_ioi: f64 = if score_subs { 20.0 } else { 25.0 };
+        let min_ioi_ms = if min_sub_ms.is_finite() {
+            base_ioi.min(min_sub_ms * 0.45).max(8.0)
+        } else {
+            base_ioi
+        };
         let det_cfg = TransientDetectorConfig {
             noise_floor_db: plan.config.noise_floor_db.clamp(-72.0, -18.0),
             threshold_multiplier: plan.config.detector_sensitivity.clamp(1.1, 4.0),
-            min_ioi_ms: if score_subs { 20.0 } else { 25.0 },
+            min_ioi_ms,
             decay_mask_scale: if score_subs { 0.16 } else { 0.32 },
             ..TransientDetectorConfig::default()
         };
@@ -810,6 +965,7 @@ pub fn spawn_training_session(
                             &samples,
                             in_sr,
                             &click,
+                            beat_unit,
                             effective_latency_ms,
                             plan.config.tolerance_ms,
                             det_cfg,
@@ -1047,10 +1203,12 @@ pub fn spawn_live_session(
         let score_subs = config.score_subdivisions;
         let beat_unit_live = config.beat_unit;
         let beat_unit_scale_live = 4.0 / (if beat_unit_live == 8 { 8.0 } else { 4.0 });
+        let base_ioi_live: f64 = if score_subs { 20.0 } else { 25.0 };
+        let min_sub_ms_live = subdivision.note_duration_ms(hi_bpm.max(start_bpm));
         let det_cfg = TransientDetectorConfig {
             noise_floor_db: config.noise_floor_db.clamp(-72.0, -18.0),
             threshold_multiplier: config.detector_sensitivity.clamp(1.1, 4.0),
-            min_ioi_ms: if score_subs { 20.0 } else { 25.0 },
+            min_ioi_ms: base_ioi_live.min(min_sub_ms_live * 0.45).max(8.0),
             decay_mask_scale: if score_subs { 0.16 } else { 0.32 },
             ..TransientDetectorConfig::default()
         };
@@ -1205,6 +1363,7 @@ pub fn spawn_live_session(
                         &samples,
                         in_sr,
                         &click,
+                        beat_unit_live,
                         effective_latency_ms,
                         config.tolerance_ms,
                         det_cfg,

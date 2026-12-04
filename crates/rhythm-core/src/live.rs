@@ -7,13 +7,16 @@ pub fn score_live_beat(
     samples: &[f32],
     sample_rate: u32,
     click: &ClickEvent,
+    beat_unit: u8,
     latency_offset_ms: f64,
     tolerance_ms: f64,
     cfg: TransientDetectorConfig,
 ) -> BeatResult {
     let tolerance = tolerance_ms.max(1.0);
-    let sub_ms = click.subdivision.note_duration_ms(click.bpm);
-    let search_radius_ms = (0.45 * sub_ms).min(100.0).max(tolerance + 5.0);
+    let beat_unit_scale = 4.0 / (if beat_unit == 8 { 8.0 } else { 4.0 });
+    let beat_ms = (60_000.0 / (click.bpm.max(1) as f64)) * beat_unit_scale;
+    let sub_ms = click.subdivision.note_duration_ms(click.bpm).min(beat_ms);
+    let search_radius_ms = (0.45 * sub_ms).min(100.0).max(5.0);
     let expected_audio_ms = click.time_ms + latency_offset_ms;
 
     if sample_rate == 0 || samples.is_empty() {
@@ -134,6 +137,7 @@ pub fn score_live_subdivisions(
             samples,
             sample_rate,
             click,
+            beat_unit,
             latency_offset_ms,
             tolerance_ms,
             cfg,

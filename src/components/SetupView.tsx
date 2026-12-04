@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AdaptiveStrategy,
   ALL_SUBDIVISIONS,
@@ -21,6 +21,7 @@ interface SetupViewProps {
   selectedOutput: string;
   channelIndex: number;
   latencyMs: number;
+  isCalibrated: boolean;
   inputLevel: number;
   error: string | null;
   onOpenCalibration: () => void;
@@ -116,6 +117,68 @@ const SUBDIVISION_TIPS: Record<Subdivision, string> = {
   "1/32T": "Тридцать вторые триоли — 12 нот на долю клика",
 };
 
+const NumericInput: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  onCommit: (val: number) => void;
+  style?: React.CSSProperties;
+}> = ({ value, min, max, onCommit, style }) => {
+  const [draft, setDraft] = useState<string>(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+
+  const commit = () => {
+    const trimmed = draft.trim();
+    const parsed = Number(trimmed);
+    if (trimmed !== "" && Number.isFinite(parsed)) {
+      const clamped = Math.max(min, Math.min(max, Math.round(parsed)));
+      setDraft(String(clamped));
+      onCommit(clamped);
+    } else {
+      setDraft(String(value));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="numeric"
+      value={focused ? draft : String(value)}
+      style={style}
+      onFocus={(e) => {
+        setFocused(true);
+        setDraft(String(value));
+        e.currentTarget.select();
+      }}
+      onChange={(e) => {
+        const clean = e.target.value.replace(/[^\d]/g, "");
+        setDraft(clean);
+        const parsed = Number(clean);
+        if (clean !== "" && Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+          onCommit(Math.round(parsed));
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        commit();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        } else if (e.key === "Escape") {
+          setDraft(String(value));
+          setFocused(false);
+          e.currentTarget.blur();
+        }
+      }}
+    />
+  );
+};
+
 export const SetupView: React.FC<SetupViewProps> = ({
   config,
   onChangeConfig,
@@ -127,6 +190,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   selectedOutput,
   channelIndex,
   latencyMs,
+  isCalibrated,
   inputLevel,
   error,
   onOpenCalibration,
@@ -136,6 +200,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   const [addingPreset, setAddingPreset] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [customSigOpen, setCustomSigOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const beatUnit = config.beatUnit === 8 ? 8 : 4;
   const isPresetSig = TIME_SIGNATURE_PRESETS.some(
@@ -531,16 +596,12 @@ export const SetupView: React.FC<SetupViewProps> = ({
                     onChangeConfig({ ...config, startBpm: v });
                   }}
                 />
-                <input
-                  type="number"
+                <NumericInput
                   min={30}
                   max={260}
                   value={practiceBpm}
                   style={{ width: 82 }}
-                  onChange={(e) => {
-                    const v = Math.max(30, Math.min(260, Number(e.target.value) || 80));
-                    onChangeConfig({ ...config, startBpm: v });
-                  }}
+                  onCommit={(v) => onChangeConfig({ ...config, startBpm: v })}
                 />
               </div>
               <span style={{ fontSize: 11, color: "var(--muted)" }}>
@@ -553,47 +614,29 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="row">
                 <div className="field" style={{ flex: 1 }}>
                   <label>Старт BPM</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={practiceBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        startBpm: Math.max(30, Math.min(260, Number(e.target.value) || 90)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, startBpm: v })}
                   />
                 </div>
                 <div className="field" style={{ flex: 1 }}>
                   <label>Пол (min)</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={config.minBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        minBpm: Math.max(30, Math.min(260, Number(e.target.value) || 60)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, minBpm: v })}
                   />
                 </div>
                 <div className="field" style={{ flex: 1 }}>
                   <label>Потолок (max)</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={config.maxBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        maxBpm: Math.max(30, Math.min(260, Number(e.target.value) || 140)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, maxBpm: v })}
                   />
                 </div>
               </div>
@@ -637,17 +680,11 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="row" style={{ alignItems: "flex-end" }}>
                 <div className="field" style={{ flex: 1 }}>
                   <label>Старт BPM</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={practiceBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        startBpm: Math.max(30, Math.min(260, Number(e.target.value) || 80)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, startBpm: v })}
                   />
                 </div>
                 <button
@@ -667,17 +704,11 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </button>
                 <div className="field" style={{ flex: 1 }}>
                   <label>Финиш BPM</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={rampEndBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        rampEndBpm: Math.max(30, Math.min(260, Number(e.target.value) || 140)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, rampEndBpm: v })}
                   />
                 </div>
               </div>
@@ -722,32 +753,20 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <div className="row">
                 <div className="field" style={{ flex: 1 }}>
                   <label>BPM от</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={config.minBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        minBpm: Math.max(30, Math.min(260, Number(e.target.value) || 60)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, minBpm: v })}
                   />
                 </div>
                 <div className="field" style={{ flex: 1 }}>
                   <label>BPM до</label>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={30}
                     max={260}
                     value={config.maxBpm}
-                    onChange={(e) =>
-                      onChangeConfig({
-                        ...config,
-                        maxBpm: Math.max(30, Math.min(260, Number(e.target.value) || 140)),
-                      })
-                    }
+                    onCommit={(v) => onChangeConfig({ ...config, maxBpm: v })}
                   />
                 </div>
               </div>
@@ -804,209 +823,301 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </button>
               ))}
             </div>
-            <label
-              className="row"
-              style={{
-                marginTop: 6,
-                gap: 8,
-                cursor: "pointer",
-                fontSize: 12.5,
-                color: "var(--text)",
-                userSelect: "none",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(config.clickSubdivisions)}
-                onChange={(e) =>
-                  onChangeConfig({ ...config, clickSubdivisions: e.target.checked })
-                }
-                style={{ width: 15, height: 15, accentColor: "var(--accent)", cursor: "pointer" }}
-              />
-              <span>Кликать сабдивижены в метрономе</span>
-            </label>
-            {config.clickSubdivisions && (
-              <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                Тихие щелчки между долями (включая 2 такта привыкания): 1-я доля — сильный акцент,
-                четверти — средний, сабдивижены — тише.
-              </span>
-            )}
-            <label
-              className="row"
-              style={{
-                marginTop: 4,
-                gap: 8,
-                cursor: "pointer",
-                fontSize: 12.5,
-                color: "var(--text)",
-                userSelect: "none",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={Boolean(config.scoreSubdivisions)}
-                onChange={(e) =>
-                  onChangeConfig({ ...config, scoreSubdivisions: e.target.checked })
-                }
-                style={{ width: 15, height: 15, accentColor: "var(--accent)", cursor: "pointer" }}
-              />
-              <span>Оценивать попадания в сабдивижены</span>
-            </label>
-            {config.scoreSubdivisions && (
-              <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                Отслеживает каждую ноту внутри доли (1/8, 1/16, 1/32, триоли) с разбором сильных vs
-                слабых ударов. Лучше всего работает на ровном штрихе в умеренных темпах.
-              </span>
-            )}
           </div>
 
-          <div className="field">
-            <label>Gap-Click (исчезающий клик)</label>
-            <div className="pill-group">
-              {GAP_CLICK_OPTIONS.map((g) => (
-                <button
-                  key={g.value}
-                  type="button"
-                  className={`pill has-tip ${config.gapClick === g.value ? "active" : ""}`}
-                  style={{ fontSize: 12, padding: "6px 11px" }}
-                  data-tip={g.tip}
-                  title={g.tip}
-                  onClick={() => onChangeConfig({ ...config, gapClick: g.value })}
-                >
-                  {g.label}
-                </button>
-              ))}
+          {beatUnit === 8 && config.subdivisions.some((s) => s.endsWith("T")) && (
+            <div
+              style={{
+                padding: "7px 10px",
+                borderRadius: 8,
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+                fontSize: 11.5,
+                color: "#fbbf24",
+                lineHeight: 1.4,
+              }}
+            >
+              Триоли (1/8T, 1/16T, 1/32T) в размерах /8 сейчас не выравниваются по группировке
+              такта (например, 2+2+3). Для точной сетки используй прямые длительности или размер /4.
             </div>
-            <span style={{ fontSize: 11, color: "var(--muted)" }}>
-              {GAP_CLICK_OPTIONS.find((g) => g.value === config.gapClick)?.tip}
-            </span>
-          </div>
+          )}
 
-          <div className="field">
-            <div className="row-between">
-              <label>Размер такта</label>
-              <span className="mono" style={{ fontSize: 12, color: "var(--shiba)", fontWeight: 700 }}>
-                {config.beatsPerBar}/{beatUnit}
+          <div
+            style={{
+              borderTop: "1px solid var(--border)",
+              paddingTop: 10,
+              marginTop: 2,
+            }}
+          >
+            <button
+              type="button"
+              className="row-between"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              style={{
+                width: "100%",
+                background: "var(--surface-2)",
+                border: "1px solid var(--border)",
+                borderRadius: 10,
+                padding: "9px 12px",
+                cursor: "pointer",
+                color: "var(--text)",
+                fontSize: 12.5,
+                fontWeight: 600,
+              }}
+            >
+              <span>{advancedOpen ? "▾" : "▸"} Расширенные настройки</span>
+              <span
+                className="mono"
+                style={{ fontSize: 11, color: "var(--muted)", fontWeight: 500 }}
+              >
+                {[
+                  `${config.beatsPerBar}/${beatUnit}`,
+                  config.gapClick !== "off"
+                    ? `Gap: ${GAP_CLICK_OPTIONS.find((g) => g.value === config.gapClick)?.label}`
+                    : null,
+                  config.clickSubdivisions && config.scoreSubdivisions
+                    ? "Сабд: клик+оценка"
+                    : config.clickSubdivisions
+                    ? "Сабд: клик"
+                    : config.scoreSubdivisions
+                    ? "Сабд: оценка"
+                    : null,
+                  config.activeClickBeats.length < config.beatsPerBar
+                    ? `Доли: ${config.activeClickBeats.map((b) => b + 1).join(",")}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </span>
-            </div>
-            <div className="pill-group">
-              {TIME_SIGNATURE_PRESETS.map((p) => {
-                const active = !customSigOpen && config.beatsPerBar === p.beats && beatUnit === p.unit;
-                return (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={`pill ${active ? "active" : ""}`}
-                    style={{ fontSize: 12.5, padding: "6px 12px" }}
-                    onClick={() => {
-                      setCustomSigOpen(false);
-                      applyTimeSignature(p.beats, p.unit);
+            </button>
+
+            {advancedOpen && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 14,
+                  marginTop: 12,
+                  paddingTop: 4,
+                }}
+              >
+                <div className="field">
+                  <label>Сабдивижены (метроном и оценка)</label>
+                  <label
+                    className="row"
+                    style={{
+                      marginTop: 2,
+                      gap: 8,
+                      cursor: "pointer",
+                      fontSize: 12.5,
+                      color: "var(--text)",
+                      userSelect: "none",
                     }}
                   >
-                    {p.label}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                className={`pill ${showCustomSig ? "active" : ""}`}
-                style={{ fontSize: 12.5, padding: "6px 12px" }}
-                onClick={() => setCustomSigOpen(true)}
-              >
-                Свой
-              </button>
-            </div>
-            {showCustomSig && (
-              <div className="row" style={{ marginTop: 4, gap: 8 }}>
-                <input
-                  type="number"
-                  min={2}
-                  max={16}
-                  value={config.beatsPerBar}
-                  style={{ width: 72, padding: "6px 10px", fontSize: 13 }}
-                  onChange={(e) => applyTimeSignature(Number(e.target.value) || 4, beatUnit)}
-                />
-                <span className="mono" style={{ color: "var(--muted)", fontSize: 15 }}>
-                  /
-                </span>
-                {[4, 8].map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    className={`pill ${beatUnit === u ? "active" : ""}`}
-                    style={{ padding: "5px 12px", fontSize: 12.5 }}
-                    onClick={() => applyTimeSignature(config.beatsPerBar, u)}
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.clickSubdivisions)}
+                      onChange={(e) =>
+                        onChangeConfig({ ...config, clickSubdivisions: e.target.checked })
+                      }
+                      style={{ width: 15, height: 15, accentColor: "var(--accent)", cursor: "pointer" }}
+                    />
+                    <span>Кликать сабдивижены в метрономе</span>
+                  </label>
+                  {config.clickSubdivisions && (
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                      Тихие щелчки между долями (включая 2 такта привыкания): 1-я доля — сильный
+                      акцент, четверти — средний, сабдивижены — тише.
+                    </span>
+                  )}
+                  <label
+                    className="row"
+                    style={{
+                      marginTop: 4,
+                      gap: 8,
+                      cursor: "pointer",
+                      fontSize: 12.5,
+                      color: "var(--text)",
+                      userSelect: "none",
+                    }}
                   >
-                    {u}
-                  </button>
-                ))}
-                <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                  {beatUnit === 8 ? "восьмыми долями" : "четвертными долями"}
-                </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.scoreSubdivisions)}
+                      onChange={(e) =>
+                        onChangeConfig({ ...config, scoreSubdivisions: e.target.checked })
+                      }
+                      style={{ width: 15, height: 15, accentColor: "var(--accent)", cursor: "pointer" }}
+                    />
+                    <span>Оценивать попадания в сабдивижены</span>
+                  </label>
+                  {config.scoreSubdivisions && (
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                      Отслеживает каждую ноту внутри доли (1/8, 1/16, 1/32, триоли) с разбором
+                      сильных vs слабых ударов. Лучше всего работает на ровном штрихе в умеренных
+                      темпах.
+                    </span>
+                  )}
+                </div>
+
+                <div className="field">
+                  <label>Gap-Click (исчезающий клик)</label>
+                  <div className="pill-group">
+                    {GAP_CLICK_OPTIONS.map((g) => (
+                      <button
+                        key={g.value}
+                        type="button"
+                        className={`pill has-tip ${config.gapClick === g.value ? "active" : ""}`}
+                        style={{ fontSize: 12, padding: "6px 11px" }}
+                        data-tip={g.tip}
+                        title={g.tip}
+                        onClick={() => onChangeConfig({ ...config, gapClick: g.value })}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                  <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                    {GAP_CLICK_OPTIONS.find((g) => g.value === config.gapClick)?.tip}
+                  </span>
+                </div>
+
+                <div className="field">
+                  <div className="row-between">
+                    <label>Размер такта</label>
+                    <span
+                      className="mono"
+                      style={{ fontSize: 12, color: "var(--shiba)", fontWeight: 700 }}
+                    >
+                      {config.beatsPerBar}/{beatUnit}
+                    </span>
+                  </div>
+                  <div className="pill-group">
+                    {TIME_SIGNATURE_PRESETS.map((p) => {
+                      const active =
+                        !customSigOpen && config.beatsPerBar === p.beats && beatUnit === p.unit;
+                      return (
+                        <button
+                          key={p.label}
+                          type="button"
+                          className={`pill ${active ? "active" : ""}`}
+                          style={{ fontSize: 12.5, padding: "6px 12px" }}
+                          onClick={() => {
+                            setCustomSigOpen(false);
+                            applyTimeSignature(p.beats, p.unit);
+                          }}
+                        >
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className={`pill ${showCustomSig ? "active" : ""}`}
+                      style={{ fontSize: 12.5, padding: "6px 12px" }}
+                      onClick={() => setCustomSigOpen(true)}
+                    >
+                      Свой
+                    </button>
+                  </div>
+                  {showCustomSig && (
+                    <div className="row" style={{ marginTop: 4, gap: 8 }}>
+                      <NumericInput
+                        min={2}
+                        max={16}
+                        value={config.beatsPerBar}
+                        style={{ width: 72, padding: "6px 10px", fontSize: 13 }}
+                        onCommit={(v) => applyTimeSignature(v, beatUnit)}
+                      />
+                      <span className="mono" style={{ color: "var(--muted)", fontSize: 15 }}>
+                        /
+                      </span>
+                      {[4, 8].map((u) => (
+                        <button
+                          key={u}
+                          type="button"
+                          className={`pill ${beatUnit === u ? "active" : ""}`}
+                          style={{ padding: "5px 12px", fontSize: 12.5 }}
+                          onClick={() => applyTimeSignature(config.beatsPerBar, u)}
+                        >
+                          {u}
+                        </button>
+                      ))}
+                      <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                        {beatUnit === 8 ? "восьмыми долями" : "четвертными долями"}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="field">
+                  <label>Звучащие доли клика (рабочие такты)</label>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {[
+                      {
+                        label: "Все",
+                        beats: Array.from({ length: config.beatsPerBar }, (_, i) => i),
+                      },
+                      ...(config.beatsPerBar >= 4
+                        ? [
+                            { label: "2 и 4", beats: [1, 3] },
+                            { label: "1 и 3", beats: [0, 2] },
+                          ]
+                        : []),
+                      { label: "Только 1", beats: [0] },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{
+                          padding: "4px 10px",
+                          fontSize: 11.5,
+                          borderRadius: 8,
+                          whiteSpace: "nowrap",
+                        }}
+                        onClick={() =>
+                          onChangeConfig({
+                            ...config,
+                            activeClickBeats: preset.beats.filter((b) => b < config.beatsPerBar),
+                          })
+                        }
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="pill-group">
+                    {Array.from({ length: config.beatsPerBar }, (_, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className={`pill ${config.activeClickBeats.includes(idx) ? "active" : ""}`}
+                        style={{ minWidth: 44 }}
+                        onClick={() => toggleClickBeat(idx)}
+                      >
+                        {idx + 1}
+                      </button>
+                    ))}
+                  </div>
+                  <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                    На 2 тактах привыкания всегда звучат все доли (в таймер не идут). Оценивается
+                    каждая четвертная доля, даже если клик на ней выключен.
+                  </span>
+                </div>
               </div>
             )}
-          </div>
-
-          <div className="field">
-            <label>Звучащие доли клика (рабочие такты)</label>
-            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-              {[
-                {
-                  label: "Все",
-                  beats: Array.from({ length: config.beatsPerBar }, (_, i) => i),
-                },
-                ...(config.beatsPerBar >= 4
-                  ? [
-                      { label: "2 и 4", beats: [1, 3] },
-                      { label: "1 и 3", beats: [0, 2] },
-                    ]
-                  : []),
-                { label: "Только 1", beats: [0] },
-              ].map((preset) => (
-                <button
-                  key={preset.label}
-                  type="button"
-                  className="btn btn-secondary"
-                  style={{
-                    padding: "4px 10px",
-                    fontSize: 11.5,
-                    borderRadius: 8,
-                    whiteSpace: "nowrap",
-                  }}
-                  onClick={() =>
-                    onChangeConfig({
-                      ...config,
-                      activeClickBeats: preset.beats.filter((b) => b < config.beatsPerBar),
-                    })
-                  }
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <div className="pill-group">
-              {Array.from({ length: config.beatsPerBar }, (_, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className={`pill ${config.activeClickBeats.includes(idx) ? "active" : ""}`}
-                  style={{ minWidth: 44 }}
-                  onClick={() => toggleClickBeat(idx)}
-                >
-                  {idx + 1}
-                </button>
-              ))}
-            </div>
-            <span style={{ fontSize: 11, color: "var(--muted)" }}>
-              На 2 тактах привыкания всегда звучат все доли (в таймер не идут). Оценивается каждая
-              четвертная доля, даже если клик на ней выключен.
-            </span>
           </div>
         </div>
 
         <div
           className="card"
-          style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 18 }}
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+            alignSelf: "start",
+          }}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div className="row-between" style={{ marginBottom: 0 }}>
@@ -1074,7 +1185,13 @@ export const SetupView: React.FC<SetupViewProps> = ({
             <div>
               <div style={{ fontSize: 12, color: "var(--muted)" }}>Компенсация задержки</div>
               <div style={{ fontFamily: "var(--mono)", fontSize: 18, fontWeight: 700, marginTop: 2 }}>
-                {latencyMs.toFixed(1)} мс
+                {isCalibrated ? (
+                  `${latencyMs.toFixed(1)} мс`
+                ) : (
+                  <span style={{ color: "#fbbf24", fontSize: 14 }}>
+                    не откалибровано (0.0 мс)
+                  </span>
+                )}
               </div>
             </div>
             <button type="button" className="btn btn-secondary" onClick={onOpenCalibration}>

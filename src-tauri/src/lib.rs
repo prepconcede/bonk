@@ -5,7 +5,7 @@ mod logger;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use audio::{AudioDevicesInfo, CalibrationResult, LastSessionAudio};
+use audio::{AudioDevicesInfo, CalibrationResult, LastSessionAudio, LoopbackCalibrationResult};
 use db::{Database, SessionSummary};
 use logger::LogInfo;
 use rhythm_core::{
@@ -101,7 +101,7 @@ fn get_calibration(
     state: State<'_, AppState>,
     input_device: String,
     output_device: String,
-) -> Result<f64, String> {
+) -> Result<Option<f64>, String> {
     state.db.get_calibration(&input_device, &output_device)
 }
 
@@ -135,6 +135,32 @@ async fn run_calibration(
     })
     .await
     .map_err(|e| format!("Ошибка потока калибровки: {e}"))??;
+
+    state
+        .db
+        .set_calibration(&input_device, &output_device, res.latency_ms)?;
+
+    Ok(res)
+}
+
+#[tauri::command]
+async fn run_loopback_calibration(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input_device: String,
+    output_device: String,
+    channel_index: usize,
+) -> Result<LoopbackCalibrationResult, String> {
+    state.stop_monitor_inner();
+    state.stop_session_inner();
+
+    let in_name = input_device.clone();
+    let out_name = output_device.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        audio::run_loopback_calibration_blocking(Some(in_name), Some(out_name), channel_index, app)
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока loopback-калибровки: {e}"))??;
 
     state
         .db
@@ -465,6 +491,7 @@ pub fn run() {
             get_calibration,
             set_calibration,
             run_calibration,
+            run_loopback_calibration,
             start_session,
             set_live_bpm,
             stop_session,
