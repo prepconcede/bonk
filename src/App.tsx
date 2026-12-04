@@ -1,28 +1,47 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   AudioDevicesInfo,
   ClickTimbre,
+  GamificationSummary,
   HistoryAnalytics,
+  isExamMode,
+  LiveFeedbackPayload,
   SessionConfig,
   SessionPreset,
   SessionReport,
   SessionSummary,
   SessionTickPayload,
+  Trophy,
   WeakSpotRecommendation,
 } from "./types";
 import { SetupView } from "./components/SetupView";
 import { LiveSessionView } from "./components/LiveSessionView";
 import { ResultsView } from "./components/ResultsView";
 import { HistoryView } from "./components/HistoryView";
+import { ReminderSettings, TrophiesView } from "./components/TrophiesView";
+import { SettingsView } from "./components/SettingsView";
+import { StreakSplash } from "./components/StreakSplash";
+import { OnboardingModal } from "./components/OnboardingModal";
 import { CalibrationModal } from "./components/CalibrationModal";
 
-type Screen = "setup" | "live" | "results" | "history";
+type Screen = "setup" | "live" | "results" | "history" | "trophies" | "settings";
 
 const STORAGE_CONFIG_KEY = "bonk:lastConfig:v1";
 const STORAGE_AUDIO_KEY = "bonk:lastAudio:v1";
 const STORAGE_PRESETS_KEY = "bonk:presets:v1";
+const STORAGE_REMINDER_KEY = "bonk:reminder:v1";
+const STORAGE_LAST_NOTIFIED_KEY = "bonk:lastNotifiedDate:v1";
+const STORAGE_ONBOARDED_KEY = "bonk:onboarded:v1";
+const STORAGE_LAST_SPLASH_KEY = "bonk:lastSplashDate:v1";
+
+function getLocalTodayKey(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+    now.getDate()
+  ).padStart(2, "0")}`;
+}
 
 const DEFAULT_CONFIG: SessionConfig = {
   minBpm: 80,
@@ -31,6 +50,7 @@ const DEFAULT_CONFIG: SessionConfig = {
   subdivisions: ["1/4", "1/8", "1/16", "1/32"],
   toleranceMs: 10,
   beatsPerBar: 4,
+  beatUnit: 4,
   activeClickBeats: [0, 1, 2, 3],
   minActiveBars: 4,
   maxActiveBars: 8,
@@ -40,6 +60,16 @@ const DEFAULT_CONFIG: SessionConfig = {
   trainingMode: "randomBlocks",
   pyramidBarsPerStep: 2,
   clickTimbre: "sine",
+  startBpm: 90,
+  adaptiveStepBpm: 5,
+  adaptiveEvalBars: 2,
+  adaptiveDownThreshold: 60,
+  adaptiveUpThreshold: 85,
+  showLiveFeedback: true,
+  rampEndBpm: 140,
+  rampStepBpm: 5,
+  rampEveryBars: 4,
+  adaptiveStrategy: "speedTrainer",
 };
 
 function loadStoredConfig(): SessionConfig {
@@ -83,6 +113,20 @@ function loadStoredPresets(): SessionPreset[] {
   }
 }
 
+function loadStoredReminder(): ReminderSettings {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_REMINDER_KEY);
+    if (!raw) return { enabled: false, time: "20:00" };
+    const parsed = JSON.parse(raw);
+    return {
+      enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : false,
+      time: typeof parsed.time === "string" && /^\d{2}:\d{2}$/.test(parsed.time) ? parsed.time : "20:00",
+    };
+  } catch {
+    return { enabled: false, time: "20:00" };
+  }
+}
+
 export const App: React.FC = () => {
   const initialAudio = loadStoredAudio();
   const [screen, setScreen] = useState<Screen>("setup");
@@ -98,9 +142,24 @@ export const App: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const [liveTick, setLiveTick] = useState<SessionTickPayload | null>(null);
+  const [liveFeedback, setLiveFeedback] = useState<LiveFeedbackPayload | null>(null);
+  const [liveHistory, setLiveHistory] = useState<LiveFeedbackPayload[]>([]);
   const [report, setReport] = useState<SessionReport | null>(null);
   const [history, setHistory] = useState<SessionSummary[]>([]);
   const [analytics, setAnalytics] = useState<HistoryAnalytics | null>(null);
+  const [gamification, setGamification] = useState<GamificationSummary | null>(null);
+  const [newlyUnlocked, setNewlyUnlocked] = useState<Trophy[]>([]);
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(STORAGE_ONBOARDED_KEY) !== "true";
+    } catch {
+      return false;
+    }
+  });
+  const [showStreakSplash, setShowStreakSplash] = useState<boolean>(false);
+  const [reminder, setReminder] = useState<ReminderSettings>(loadStoredReminder);
+  const prevUnlockedIdsRef = useRef<Set<string>>(new Set());
+  const splashCheckedRef = useRef<boolean>(false);
 
   const loadDevices = useCallback(async () => {
     try {
@@ -148,14 +207,78 @@ export const App: React.FC = () => {
     }
   }, [presets]);
 
-  const loadHistory = useCallback(async () => {
+  useEffect(() => {
     try {
-      const [list, stats] = await Promise.all([
+      window.localStorage.setItem(STORAGE_REMINDER_KEY, JSON.stringify(reminder));
+    } catch {
+      // ignore
+    }
+  }, [reminder]);
+
+  // Daily reminder check every 30s while app is running
+  useEffect(() => {
+    if (!reminder.enabled || !gamification) return;
+    const checkReminder = () => {
+      if (gamification.streak.practicedToday) return;
+      const now = new Date();
+      const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+        now.getDate()
+      ).padStart(2, "0")}`;
+      if (window.localStorage.getItem(STORAGE_LAST_NOTIFIED_KEY) === todayKey) return;
+
+      const [hh, mm] = reminder.time.split(":").map(Number);
+      const nowMins = now.getHours() * 60 + now.getMinutes();
+      const targetMins = (hh || 20) * 60 + (mm || 0);
+      if (nowMins >= targetMins) {
+        window.localStorage.setItem(STORAGE_LAST_NOTIFIED_KEY, todayKey);
+        const body =
+          gamification.streak.currentStreakDays > 0
+            ? `Твой стрик ${gamification.streak.currentStreakDays} дн. ждёт! Зайди на 3-минутный экзамен, чтобы не потушить огонёк.`
+            : "Время размять правую руку — сдай один экзамен в Bonk и запусти стрик!";
+        invoke("send_practice_notification", {
+          title: "Bonk — пора на тренировку! 🔥",
+          body,
+        }).catch(() => {});
+      }
+    };
+    checkReminder();
+    const timer = window.setInterval(checkReminder, 30_000);
+    return () => window.clearInterval(timer);
+  }, [reminder, gamification]);
+
+  const loadHistory = useCallback(async (checkNewUnlocks = false) => {
+    try {
+      const [list, stats, gam] = await Promise.all([
         invoke<SessionSummary[]>("list_sessions"),
         invoke<HistoryAnalytics>("get_history_analytics"),
+        invoke<GamificationSummary>("get_gamification"),
       ]);
       setHistory(list);
       setAnalytics(stats);
+      setGamification(gam);
+
+      const nowUnlocked = new Set(gam.trophies.filter((t) => t.unlocked).map((t) => t.id));
+      if (checkNewUnlocks) {
+        const fresh = gam.trophies.filter(
+          (t) => t.unlocked && !prevUnlockedIdsRef.current.has(t.id)
+        );
+        setNewlyUnlocked(fresh);
+      }
+      prevUnlockedIdsRef.current = nowUnlocked;
+      if (!splashCheckedRef.current) {
+        splashCheckedRef.current = true;
+        try {
+          const isOnboarded = window.localStorage.getItem(STORAGE_ONBOARDED_KEY) === "true";
+          const today = getLocalTodayKey();
+          const lastSplash = window.localStorage.getItem(STORAGE_LAST_SPLASH_KEY);
+          if (isOnboarded && lastSplash !== today) {
+            window.localStorage.setItem(STORAGE_LAST_SPLASH_KEY, today);
+            setShowStreakSplash(true);
+          }
+        } catch {
+          // ignore
+        }
+      }
     } catch {
       // ignore
     }
@@ -177,9 +300,9 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, [selectedInput, selectedOutput]);
 
-  // Run lightweight input VU monitor on Setup screen (when calibration modal is closed)
+  // Run lightweight input VU monitor on Setup & Settings screens (when calibration modal is closed)
   useEffect(() => {
-    if (screen !== "setup" || showCalibration || !selectedInput) {
+    if ((screen !== "setup" && screen !== "settings") || showCalibration || !selectedInput) {
       invoke("stop_input_monitor").catch(() => {});
       return;
     }
@@ -223,13 +346,18 @@ export const App: React.FC = () => {
     const unTick = listen<SessionTickPayload>("session:tick", (ev) => {
       setLiveTick(ev.payload);
     });
+    const unFeedback = listen<LiveFeedbackPayload>("session:live-feedback", (ev) => {
+      setLiveFeedback(ev.payload);
+      setLiveHistory((prev) => [...prev.slice(-23), ev.payload]);
+    });
     const unComplete = listen<SessionReport>("session:complete", (ev) => {
       setReport(ev.payload);
       setScreen("results");
-      loadHistory();
+      loadHistory(isExamMode(ev.payload.trainingMode));
     });
     return () => {
       unTick.then((u) => u());
+      unFeedback.then((u) => u());
       unComplete.then((u) => u());
     };
   }, [loadHistory]);
@@ -237,6 +365,9 @@ export const App: React.FC = () => {
   const handleStartSession = useCallback(async () => {
     setError(null);
     setLiveTick(null);
+    setLiveFeedback(null);
+    setLiveHistory([]);
+    setNewlyUnlocked([]);
     try {
       await invoke("start_session", {
         config,
@@ -250,6 +381,11 @@ export const App: React.FC = () => {
       setError(String(e));
     }
   }, [config, selectedInput, selectedOutput, channelIndex, latencyMs]);
+
+  const handleSetLiveBpm = useCallback((bpm: number) => {
+    const clamped = Math.max(30, Math.min(300, Math.round(bpm)));
+    invoke("set_live_bpm", { bpm: clamped }).catch(() => {});
+  }, []);
 
   const handleStopSession = useCallback(async () => {
     try {
@@ -283,15 +419,22 @@ export const App: React.FC = () => {
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
 
       if (e.code === "Escape") {
-        if (showCalibration) {
+        if (showStreakSplash) {
+          setShowStreakSplash(false);
+        } else if (showCalibration) {
           setShowCalibration(false);
-        } else if (screen === "results" || screen === "history") {
+        } else if (
+          screen === "results" ||
+          screen === "history" ||
+          screen === "trophies" ||
+          screen === "settings"
+        ) {
           setScreen("setup");
         }
         return;
       }
 
-      if (showCalibration) return;
+      if (showCalibration || showStreakSplash || showOnboarding) return;
 
       if (e.code === "Space" && (screen === "setup" || screen === "live")) {
         e.preventDefault();
@@ -312,7 +455,7 @@ export const App: React.FC = () => {
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [screen, showCalibration, handleStartSession, handleStopSession]);
+  }, [screen, showCalibration, showStreakSplash, showOnboarding, handleStartSession, handleStopSession]);
 
   const handleOpenHistorySession = async (id: number) => {
     try {
@@ -364,25 +507,63 @@ export const App: React.FC = () => {
         </div>
 
         {screen !== "live" && (
-          <nav className="nav-tabs">
-            <button
-              type="button"
-              className={`nav-tab ${screen === "setup" || screen === "results" ? "active" : ""}`}
-              onClick={() => setScreen("setup")}
-            >
-              Тренировка
-            </button>
-            <button
-              type="button"
-              className={`nav-tab ${screen === "history" ? "active" : ""}`}
-              onClick={() => {
-                loadHistory();
-                setScreen("history");
-              }}
-            >
-              История ({history.length})
-            </button>
-          </nav>
+          <>
+            <nav className="nav-tabs">
+              <button
+                type="button"
+                className={`nav-tab ${screen === "setup" || screen === "results" ? "active" : ""}`}
+                onClick={() => setScreen("setup")}
+              >
+                Главная
+              </button>
+              <button
+                type="button"
+                className={`nav-tab ${screen === "history" ? "active" : ""}`}
+                onClick={() => {
+                  loadHistory();
+                  setScreen("history");
+                }}
+              >
+                История ({history.length})
+              </button>
+              <button
+                type="button"
+                className={`nav-tab ${screen === "trophies" ? "active" : ""}`}
+                onClick={() => {
+                  loadHistory();
+                  setScreen("trophies");
+                }}
+              >
+                Трофеи
+                {gamification
+                  ? ` (${gamification.unlockedCount}/${gamification.totalCount})`
+                  : ""}
+              </button>
+              <button
+                type="button"
+                className={`nav-tab ${screen === "settings" ? "active" : ""}`}
+                onClick={() => setScreen("settings")}
+              >
+                Настройки
+              </button>
+            </nav>
+
+            {gamification && (
+              <button
+                type="button"
+                className={`streak-header-pill ${
+                  gamification.streak.currentStreakDays > 0 ? "active" : ""
+                }`}
+                title="Ежедневный стрик экзаменов"
+                onClick={() => {
+                  loadHistory();
+                  setScreen("trophies");
+                }}
+              >
+                🔥 <span className="mono">{gamification.streak.currentStreakDays}</span>
+              </button>
+            )}
+          </>
         )}
       </header>
 
@@ -394,22 +575,14 @@ export const App: React.FC = () => {
           onSavePreset={handleSavePreset}
           onApplyPreset={(p) => setConfig({ ...p.config })}
           onDeletePreset={handleDeletePreset}
-          devices={devices}
           selectedInput={selectedInput}
           selectedOutput={selectedOutput}
           channelIndex={channelIndex}
           latencyMs={latencyMs}
           inputLevel={inputLevel}
           error={error}
-          onSelectInput={(name) => {
-            setSelectedInput(name);
-            setChannelIndex(0);
-          }}
-          onSelectOutput={setSelectedOutput}
-          onSelectChannel={setChannelIndex}
-          onRefreshDevices={loadDevices}
           onOpenCalibration={() => setShowCalibration(true)}
-          onPreviewTimbre={handlePreviewTimbre}
+          onOpenSettings={() => setScreen("settings")}
           onStart={handleStartSession}
         />
       )}
@@ -417,7 +590,11 @@ export const App: React.FC = () => {
       {screen === "live" && (
         <LiveSessionView
           tick={liveTick}
+          feedback={liveFeedback}
+          feedbackHistory={liveHistory}
+          config={config}
           inputLevel={inputLevel}
+          onSetLiveBpm={handleSetLiveBpm}
           onStop={handleStopSession}
         />
       )}
@@ -426,8 +603,10 @@ export const App: React.FC = () => {
         <ResultsView
           report={report}
           selectedOutput={selectedOutput}
+          newlyUnlocked={newlyUnlocked}
           onNewSession={() => setScreen("setup")}
           onRepeatSession={handleStartSession}
+          onOpenTrophies={() => setScreen("trophies")}
         />
       )}
 
@@ -438,6 +617,88 @@ export const App: React.FC = () => {
           onOpen={handleOpenHistorySession}
           onDelete={handleDeleteHistorySession}
           onTrainWeakSpot={handleTrainWeakSpot}
+        />
+      )}
+
+      {screen === "trophies" && (
+        <TrophiesView
+          gamification={gamification}
+          onStartExam={() => {
+            setConfig((prev) => ({
+              ...prev,
+              trainingMode: isExamMode(prev.trainingMode) ? prev.trainingMode : "randomBlocks",
+            }));
+            setScreen("setup");
+          }}
+        />
+      )}
+
+      {screen === "settings" && (
+        <SettingsView
+          config={config}
+          onChangeConfig={setConfig}
+          devices={devices}
+          selectedInput={selectedInput}
+          selectedOutput={selectedOutput}
+          channelIndex={channelIndex}
+          latencyMs={latencyMs}
+          inputLevel={inputLevel}
+          reminder={reminder}
+          onSelectInput={(name) => {
+            setSelectedInput(name);
+            setChannelIndex(0);
+          }}
+          onSelectOutput={setSelectedOutput}
+          onSelectChannel={setChannelIndex}
+          onRefreshDevices={loadDevices}
+          onOpenCalibration={() => setShowCalibration(true)}
+          onPreviewTimbre={handlePreviewTimbre}
+          onChangeReminder={setReminder}
+          onTestReminder={async () => {
+            await invoke("send_practice_notification", {
+              title: "Bonk — проверка напоминания 🔥",
+              body: "Отлично работает! Напомним зайти и сдать экзамен в выбранное время.",
+            }).catch(() => {});
+          }}
+        />
+      )}
+
+      {showOnboarding && screen !== "live" && (
+        <OnboardingModal
+          devices={devices}
+          selectedInput={selectedInput}
+          selectedOutput={selectedOutput}
+          channelIndex={channelIndex}
+          inputLevel={inputLevel}
+          clickTimbre={config.clickTimbre}
+          reminder={reminder}
+          onSelectInput={(name) => {
+            setSelectedInput(name);
+            setChannelIndex(0);
+          }}
+          onSelectOutput={setSelectedOutput}
+          onSelectChannel={setChannelIndex}
+          onSelectTimbre={(t) => {
+            setConfig((prev) => ({ ...prev, clickTimbre: t }));
+            handlePreviewTimbre(t);
+          }}
+          onChangeReminder={setReminder}
+          onComplete={() => {
+            try {
+              window.localStorage.setItem(STORAGE_ONBOARDED_KEY, "true");
+              window.localStorage.setItem(STORAGE_LAST_SPLASH_KEY, getLocalTodayKey());
+            } catch {
+              // ignore
+            }
+            setShowOnboarding(false);
+          }}
+        />
+      )}
+
+      {showStreakSplash && !showOnboarding && gamification && screen !== "live" && (
+        <StreakSplash
+          gamification={gamification}
+          onClose={() => setShowStreakSplash(false)}
         />
       )}
 

@@ -1,0 +1,619 @@
+/* ==========================================================================
+   Bonk Design Polish — Premium dark-mode depth, metallic craft & micro-motion
+   Imported after src/styles.css
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. Trophy Cards & Rarity Craft
+   -------------------------------------------------------------------------- */
+.trophy-card {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(32, 36, 48, 0.92) 0%, rgba(22, 25, 34, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 4px 14px rgba(0, 0, 0, 0.28);
+  transition:
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease,
+    box-shadow 0.22s ease,
+    opacity 0.22s ease;
+}
+
+.trophy-card:hover {
+  transform: translateY(-2px);
+}
+
+.trophy-card.locked {
+  opacity: 0.78;
+  background: linear-gradient(180deg, rgba(24, 27, 36, 0.92) 0%, rgba(17, 19, 26, 0.98) 100%);
+  border-color: rgba(71, 85, 105, 0.28);
+}
+
+.trophy-card.locked:hover {
+  opacity: 0.92;
+  border-color: rgba(148, 163, 184, 0.36);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 20px rgba(0, 0, 0, 0.36);
+}
+
+/* Unlocked rarity-matched ambient tint & hover glow */
+.trophy-card.unlocked.rarity-common {
+  border-color: rgba(34, 197, 94, 0.44);
+  background:
+    radial-gradient(circle at 0% 0%, rgba(34, 197, 94, 0.11), transparent 58%),
+    linear-gradient(180deg, rgba(28, 34, 42, 0.95) 0%, rgba(20, 23, 31, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(134, 239, 172, 0.16),
+    0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.trophy-card.unlocked.rarity-common:hover {
+  border-color: rgba(74, 222, 128, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(134, 239, 172, 0.24),
+    0 10px 26px rgba(34, 197, 94, 0.14),
+    0 4px 12px rgba(0, 0, 0, 0.42);
+}
+
+.trophy-card.unlocked.rarity-rare {
+  border-color: rgba(56, 189, 248, 0.48);
+  background:
+    radial-gradient(circle at 0% 0%, rgba(56, 189, 248, 0.13), transparent 58%),
+    linear-gradient(180deg, rgba(26, 33, 46, 0.95) 0%, rgba(19, 23, 33, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, 0.18),
+    0 6px 18px rgba(0, 0, 0, 0.34);
+}
+
+.trophy-card.unlocked.rarity-rare:hover {
+  border-color: rgba(125, 211, 252, 0.78);
+  box-shadow:
+    inset 0 1px 0 rgba(186, 230, 253, 0.28),
+    0 10px 28px rgba(56, 189, 248, 0.18),
+    0 4px 12px rgba(0, 0, 0, 0.42);
+}
+
+.trophy-card.unlocked.rarity-epic {
+  border-color: rgba(168, 85, 247, 0.52);
+  background:
+    radial-gradient(circle at 0% 0%, rgba(168, 85, 247, 0.16), transparent 60%),
+    linear-gradient(180deg, rgba(31, 27, 46, 0.96) 0%, rgba(20, 19, 31, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(233, 213, 255, 0.18),
+    0 6px 20px rgba(0, 0, 0, 0.36);
+}
+
+.trophy-card.unlocked.rarity-epic:hover {
+  border-color: rgba(192, 132, 252, 0.82);
+  box-shadow:
+    inset 0 1px 0 rgba(233, 213, 255, 0.3),
+    0 12px 30px rgba(168, 85, 247, 0.22),
+    0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.trophy-card.unlocked.rarity-legendary {
+  border-color: rgba(251, 191, 36, 0.65);
+  background:
+    radial-gradient(circle at 0% 0%, rgba(251, 191, 36, 0.18), transparent 60%),
+    linear-gradient(145deg, rgba(42, 34, 20, 0.96) 0%, rgba(23, 22, 28, 0.99) 70%);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 240, 138, 0.28),
+    0 8px 24px rgba(245, 158, 11, 0.14),
+    0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.trophy-card.unlocked.rarity-legendary:hover {
+  border-color: rgba(253, 224, 71, 0.92);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 240, 138, 0.42),
+    0 12px 32px rgba(251, 191, 36, 0.26),
+    0 4px 14px rgba(0, 0, 0, 0.48);
+}
+
+/* Animated subtle golden shimmer sweep on unlocked legendary cards */
+.trophy-card.unlocked.rarity-legendary::after {
+  content: "";
+  position: absolute;
+  inset: -40% -80%;
+  width: 55%;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(254, 240, 138, 0.08) 44%,
+    rgba(254, 240, 138, 0.22) 50%,
+    rgba(254, 240, 138, 0.08) 56%,
+    transparent 80%
+  );
+  transform: translateX(-160%) skewX(-18deg);
+  animation: legendary-shimmer-sweep 5.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+@keyframes legendary-shimmer-sweep {
+  0%,
+  62% {
+    transform: translateX(-160%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(340%) skewX(-18deg);
+  }
+}
+
+.trophy-progress-track {
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+.trophy-progress-fill {
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.trophy-card.unlocked .trophy-progress-fill {
+  background: linear-gradient(90deg, #16a34a 0%, #4ade80 100%);
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.45);
+}
+
+.rarity-pill {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  letter-spacing: 0.03em;
+}
+
+/* --------------------------------------------------------------------------
+   2. Streak Hero Card, Flame Box & Header Pill
+   -------------------------------------------------------------------------- */
+.streak-hero-card {
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 6% 12%, rgba(249, 115, 22, 0.12), transparent 46%),
+    radial-gradient(circle at 96% 8%, rgba(232, 175, 92, 0.08), transparent 40%),
+    linear-gradient(180deg, rgba(24, 27, 36, 0.98) 0%, rgba(17, 19, 26, 0.99) 100%);
+  border-color: rgba(245, 158, 11, 0.3);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 237, 213, 0.08),
+    0 8px 26px rgba(0, 0, 0, 0.34);
+}
+
+.streak-flame-box {
+  position: relative;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.streak-flame-box.lit {
+  background:
+    radial-gradient(circle at 50% 45%, rgba(251, 146, 60, 0.28) 0%, rgba(249, 115, 22, 0.1) 68%, rgba(24, 20, 18, 0.9) 100%);
+  border-color: rgba(251, 146, 60, 0.68);
+  color: #fdba74;
+  box-shadow:
+    inset 0 1px 0 rgba(254, 215, 170, 0.32),
+    0 0 20px rgba(249, 115, 22, 0.26),
+    0 4px 12px rgba(0, 0, 0, 0.35);
+  animation: streak-glow-breathe 3.2s ease-in-out infinite;
+}
+
+.streak-flame-box.lit > span:first-child {
+  display: inline-block;
+  transform-origin: 50% 82%;
+  filter: drop-shadow(0 0 7px rgba(251, 146, 60, 0.72));
+  animation: bonk-flame-flicker 1.9s ease-in-out infinite;
+}
+
+.streak-header-pill {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.streak-header-pill.active {
+  background: linear-gradient(180deg, rgba(249, 115, 22, 0.22) 0%, rgba(234, 88, 12, 0.12) 100%);
+  border-color: rgba(251, 146, 60, 0.62);
+  color: #fdba74;
+  box-shadow:
+    inset 0 1px 0 rgba(254, 215, 170, 0.28),
+    0 0 14px rgba(249, 115, 22, 0.22);
+}
+
+.streak-header-pill.active:hover {
+  transform: translateY(-1px);
+  border-color: rgba(253, 186, 116, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 215, 170, 0.38),
+    0 0 20px rgba(249, 115, 22, 0.34);
+}
+
+@keyframes bonk-flame-flicker {
+  0%,
+  100% {
+    transform: scale(1) rotate(-1.5deg);
+  }
+  30% {
+    transform: scale(1.07, 1.1) rotate(2deg);
+  }
+  60% {
+    transform: scale(0.97, 1.03) rotate(-1deg);
+  }
+  82% {
+    transform: scale(1.05, 1.08) rotate(1.2deg);
+  }
+}
+
+@keyframes streak-glow-breathe {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 1px 0 rgba(254, 215, 170, 0.28),
+      0 0 16px rgba(249, 115, 22, 0.22),
+      0 4px 12px rgba(0, 0, 0, 0.35);
+  }
+  50% {
+    box-shadow:
+      inset 0 1px 0 rgba(254, 215, 170, 0.38),
+      0 0 26px rgba(249, 115, 22, 0.36),
+      0 4px 14px rgba(0, 0, 0, 0.38);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   3. Trophy Unlock Banner (Celebratory Entrance + Gold Sheen)
+   -------------------------------------------------------------------------- */
+.trophy-unlock-banner {
+  position: relative;
+  overflow: hidden;
+  border-color: rgba(251, 191, 36, 0.68);
+  background:
+    radial-gradient(circle at 12% 0%, rgba(251, 191, 36, 0.18), transparent 55%),
+    linear-gradient(135deg, rgba(36, 30, 20, 0.96) 0%, rgba(19, 21, 27, 0.99) 70%);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 240, 138, 0.28),
+    0 10px 28px rgba(245, 158, 11, 0.16),
+    0 4px 14px rgba(0, 0, 0, 0.4);
+  animation: trophy-banner-enter 0.48s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.trophy-unlock-banner::after {
+  content: "";
+  position: absolute;
+  inset: -40% -60%;
+  width: 45%;
+  background: linear-gradient(
+    112deg,
+    transparent 20%,
+    rgba(254, 240, 138, 0.1) 45%,
+    rgba(254, 240, 138, 0.26) 50%,
+    rgba(254, 240, 138, 0.1) 55%,
+    transparent 80%
+  );
+  transform: translateX(-160%) skewX(-18deg);
+  animation: legendary-shimmer-sweep 4.4s cubic-bezier(0.4, 0, 0.2, 1) 0.4s infinite;
+  pointer-events: none;
+}
+
+.trophy-unlock-item {
+  background: linear-gradient(180deg, rgba(30, 33, 44, 0.92) 0%, rgba(22, 25, 34, 0.98) 100%);
+  border-color: rgba(251, 191, 36, 0.34);
+  box-shadow: inset 0 1px 0 rgba(254, 240, 138, 0.12);
+}
+
+@keyframes trophy-banner-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   4. Bonk Banner Depth & Richer Mascot SVG Micro-Animations
+   -------------------------------------------------------------------------- */
+.bonk-banner {
+  position: relative;
+  overflow: hidden;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 24px rgba(0, 0, 0, 0.34);
+}
+
+.bonk-banner.mood-bonk {
+  background:
+    radial-gradient(circle at 12% 50%, rgba(244, 63, 94, 0.16), transparent 48%),
+    linear-gradient(180deg, rgba(26, 21, 28, 0.98) 0%, rgba(18, 19, 25, 0.99) 100%);
+  border-color: rgba(244, 63, 94, 0.62);
+  box-shadow:
+    inset 0 1px 0 rgba(253, 164, 175, 0.18),
+    0 10px 28px rgba(244, 63, 94, 0.16),
+    0 4px 12px rgba(0, 0, 0, 0.42);
+}
+
+.bonk-banner.mood-watch {
+  background:
+    radial-gradient(circle at 12% 50%, rgba(245, 158, 11, 0.13), transparent 48%),
+    linear-gradient(180deg, rgba(25, 25, 30, 0.98) 0%, rgba(19, 21, 27, 0.99) 100%);
+  border-color: rgba(245, 158, 11, 0.5);
+  box-shadow:
+    inset 0 1px 0 rgba(253, 230, 138, 0.14),
+    0 8px 24px rgba(245, 158, 11, 0.1),
+    0 4px 12px rgba(0, 0, 0, 0.38);
+}
+
+.bonk-banner.mood-approved {
+  background:
+    radial-gradient(circle at 12% 50%, rgba(34, 197, 94, 0.14), transparent 48%),
+    radial-gradient(circle at 22% 15%, rgba(251, 191, 36, 0.1), transparent 36%),
+    linear-gradient(180deg, rgba(21, 28, 28, 0.98) 0%, rgba(18, 21, 26, 0.99) 100%);
+  border-color: rgba(34, 197, 94, 0.52);
+  box-shadow:
+    inset 0 1px 0 rgba(134, 239, 172, 0.18),
+    0 8px 26px rgba(34, 197, 94, 0.14),
+    0 4px 12px rgba(0, 0, 0, 0.38);
+}
+
+.bonk-banner.mood-idle {
+  background:
+    radial-gradient(circle at 12% 50%, rgba(232, 175, 92, 0.11), transparent 48%),
+    linear-gradient(180deg, rgba(23, 25, 33, 0.98) 0%, rgba(18, 20, 27, 0.99) 100%);
+  border-color: rgba(232, 175, 92, 0.3);
+}
+
+/* Smooth idle breathing & blinking for BonkSvg */
+.cheems-idle-breathe {
+  transform-origin: 62px 122px;
+  animation: cheems-breathe 3.4s ease-in-out infinite;
+}
+
+.cheems-eye-blink {
+  transform-origin: 62px 64px;
+  animation: cheems-blink 4.6s ease-in-out infinite;
+}
+
+.bonk-halo-float {
+  transform-origin: 62px 24px;
+  animation: halo-float 2.8s ease-in-out infinite;
+}
+
+.bonk-sparkle-twinkle {
+  animation: sparkle-twinkle 2.4s ease-in-out infinite;
+}
+
+.bonk-dizzy-stars {
+  transform-origin: 62px 41px;
+  animation: dizzy-bob 1.4s ease-in-out infinite;
+}
+
+.bonk-bat-trail {
+  opacity: 0;
+  animation: bat-trail-flash 0.72s ease-out forwards;
+}
+
+@keyframes cheems-breathe {
+  0%,
+  100% {
+    transform: scale(1, 1);
+  }
+  50% {
+    transform: scale(1.015, 0.985) translateY(0.8px);
+  }
+}
+
+@keyframes cheems-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.12);
+  }
+}
+
+@keyframes halo-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2.8px);
+  }
+}
+
+@keyframes sparkle-twinkle {
+  0%,
+  100% {
+    opacity: 0.95;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes dizzy-bob {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(-2px) rotate(3deg);
+  }
+}
+
+@keyframes bat-trail-flash {
+  0%,
+  30% {
+    opacity: 0;
+  }
+  42% {
+    opacity: 0.9;
+  }
+  65% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   5. Streak Splash Modal (.streak-splash-*)
+   -------------------------------------------------------------------------- */
+.streak-splash-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 42%, rgba(249, 115, 22, 0.14), rgba(6, 7, 10, 0.84) 68%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  animation: streak-backdrop-fade 0.24s ease-out both;
+}
+
+.streak-splash-card,
+.streak-splash-modal {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  max-width: 420px;
+  padding: 28px 26px 24px;
+  border-radius: 20px;
+  text-align: center;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(249, 115, 22, 0.2), transparent 56%),
+    linear-gradient(180deg, #1a1d27 0%, #11131a 100%);
+  border: 1px solid rgba(251, 146, 60, 0.48);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 215, 170, 0.24),
+    0 24px 64px rgba(0, 0, 0, 0.65),
+    0 0 42px rgba(249, 115, 22, 0.16);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  animation: streak-splash-pop 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.streak-splash-flame-ring,
+.streak-splash-ring {
+  position: relative;
+  width: 92px;
+  height: 92px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 48%, rgba(251, 146, 60, 0.28) 0%, rgba(249, 115, 22, 0.08) 65%, transparent 100%);
+  border: 2px solid rgba(251, 146, 60, 0.65);
+  box-shadow:
+    inset 0 0 18px rgba(251, 146, 60, 0.26),
+    0 0 28px rgba(249, 115, 22, 0.34);
+  animation: streak-glow-breathe 2.6s ease-in-out infinite;
+}
+
+.streak-splash-flame {
+  font-size: 44px;
+  line-height: 1;
+  display: inline-block;
+  transform-origin: 50% 82%;
+  filter: drop-shadow(0 0 12px rgba(251, 146, 60, 0.8));
+  animation: bonk-flame-flicker 1.7s ease-in-out infinite;
+}
+
+.streak-splash-count {
+  font-family: var(--mono);
+  font-size: 40px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  background: linear-gradient(180deg, #fef08a 0%, #fb923c 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.streak-splash-title {
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.streak-splash-sub,
+.streak-splash-subtitle {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  max-width: 330px;
+}
+
+.streak-splash-days {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+.streak-splash-actions {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.streak-splash-btn,
+.streak-splash-actions .btn {
+  flex: 1;
+  transition: transform 0.16s ease, filter 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+
+.streak-splash-btn:hover,
+.streak-splash-actions .btn:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+}
+
+.streak-splash-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.streak-splash-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--text);
+}
+
+@keyframes streak-backdrop-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes streak-splash-pop {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}

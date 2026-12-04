@@ -18,7 +18,9 @@ pub fn generate_session_plan(config: &SessionConfig, seed: Option<u64>) -> Sessi
     } else {
         config.subdivisions.clone()
     };
-    let beats_per_bar = config.beats_per_bar.max(1);
+    let beats_per_bar = config.beats_per_bar.clamp(1, 16);
+    let beat_unit: u8 = if config.beat_unit == 8 { 8 } else { 4 };
+    let beat_unit_scale = 4.0 / (beat_unit as f64);
     let active_click_beats: Vec<u8> = match &config.active_click_beats {
         Some(list) => list
             .iter()
@@ -45,11 +47,14 @@ pub fn generate_session_plan(config: &SessionConfig, seed: Option<u64>) -> Sessi
 
     while active_ms < target_ms {
         let bpm = pick_bpm(&mut rng, min_bpm, max_bpm, prev_bpm);
-        let beat_ms = 60_000.0 / (bpm as f64);
+        let beat_ms = (60_000.0 / (bpm as f64)) * beat_unit_scale;
         let block_start_ms = current_ms;
 
         match config.training_mode {
-            TrainingMode::RandomBlocks => {
+            TrainingMode::RandomBlocks
+            | TrainingMode::Practice
+            | TrainingMode::Adaptive
+            | TrainingMode::TempoRamp => {
                 let subdivision = pick_subdivision(&mut rng, &subdivisions, prev_sub);
                 let planned_active_bars = rng.gen_range(min_active..=max_active);
 
@@ -190,6 +195,7 @@ pub fn generate_session_plan(config: &SessionConfig, seed: Option<u64>) -> Sessi
             max_bpm,
             subdivisions,
             beats_per_bar,
+            beat_unit,
             active_click_beats: Some(active_click_beats),
             min_active_bars: min_active,
             max_active_bars: max_active,

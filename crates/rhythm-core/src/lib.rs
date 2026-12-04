@@ -1,4 +1,6 @@
 pub mod analyzer;
+pub mod gamification;
+pub mod live;
 pub mod metronome;
 pub mod models;
 pub mod scheduler;
@@ -6,9 +8,14 @@ pub mod transient;
 
 pub use analyzer::{
     analyze_session, analyze_with_onsets, build_report, compute_history_analytics,
-    extract_waveform_slice,
+    compute_history_analytics_with_modes, extract_waveform_slice,
 };
-pub use metronome::ClickSynthesizer;
+pub use gamification::{
+    compute_gamification, DayActivity, ExamSessionSnapshot, ExamStreakInfo, GamificationSummary,
+    Trophy, TrophyRarity,
+};
+pub use live::{score_live_beat, AdaptiveDecision, AdaptiveTempoController, RampController};
+pub use metronome::{ClickSynthesizer, LiveMetronome};
 pub use models::*;
 pub use scheduler::generate_session_plan;
 pub use transient::{detect_onsets, estimate_calibration_latency, DetectedOnset, TransientDetectorConfig};
@@ -67,6 +74,7 @@ mod tests {
             subdivisions: vec![Subdivision::Eighth, Subdivision::Sixteenth],
             tolerance_ms: 10.0,
             beats_per_bar: 4,
+            beat_unit: 4,
             active_click_beats: None,
             min_active_bars: 4,
             max_active_bars: 4,
@@ -76,6 +84,16 @@ mod tests {
             training_mode: TrainingMode::RandomBlocks,
             pyramid_bars_per_step: 2,
             click_timbre: ClickTimbre::Sine,
+            start_bpm: None,
+            adaptive_step_bpm: 5,
+            adaptive_eval_bars: 2,
+            adaptive_down_threshold: 60.0,
+            adaptive_up_threshold: 85.0,
+            show_live_feedback: true,
+            ramp_end_bpm: None,
+            ramp_step_bpm: 5,
+            ramp_every_bars: 4,
+            adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
         };
         let plan = generate_session_plan(&config, Some(42));
         let scored: Vec<f64> = plan
@@ -125,6 +143,7 @@ mod tests {
             subdivisions: vec![Subdivision::Quarter],
             tolerance_ms: 10.0,
             beats_per_bar: 4,
+            beat_unit: 4,
             active_click_beats: Some(vec![1, 3]), // only beats 2 & 4
             min_active_bars: 4,
             max_active_bars: 4,
@@ -134,6 +153,16 @@ mod tests {
             training_mode: TrainingMode::RandomBlocks,
             pyramid_bars_per_step: 2,
             click_timbre: ClickTimbre::Sine,
+            start_bpm: None,
+            adaptive_step_bpm: 5,
+            adaptive_eval_bars: 2,
+            adaptive_down_threshold: 60.0,
+            adaptive_up_threshold: 85.0,
+            show_live_feedback: true,
+            ramp_end_bpm: None,
+            ramp_step_bpm: 5,
+            ramp_every_bars: 4,
+            adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
         };
         let plan = generate_session_plan(&config, Some(7));
 
@@ -249,6 +278,7 @@ mod tests {
             subdivisions: vec![Subdivision::EighthTriplet],
             tolerance_ms: 10.0,
             beats_per_bar: 4,
+            beat_unit: 4,
             active_click_beats: None,
             min_active_bars: 4,
             max_active_bars: 4,
@@ -258,6 +288,16 @@ mod tests {
             training_mode: TrainingMode::RandomBlocks,
             pyramid_bars_per_step: 2,
             click_timbre: ClickTimbre::Woodblock,
+            start_bpm: None,
+            adaptive_step_bpm: 5,
+            adaptive_eval_bars: 2,
+            adaptive_down_threshold: 60.0,
+            adaptive_up_threshold: 85.0,
+            show_live_feedback: true,
+            ramp_end_bpm: None,
+            ramp_step_bpm: 5,
+            ramp_every_bars: 4,
+            adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
         };
         let plan = generate_session_plan(&config, Some(11));
         let active: Vec<&ClickEvent> = plan.clicks.iter().filter(|c| !c.is_count_in).collect();
@@ -282,6 +322,7 @@ mod tests {
             ],
             tolerance_ms: 10.0,
             beats_per_bar: 4,
+            beat_unit: 4,
             active_click_beats: None,
             min_active_bars: 4,
             max_active_bars: 8,
@@ -291,6 +332,16 @@ mod tests {
             training_mode: TrainingMode::Pyramid,
             pyramid_bars_per_step: 2,
             click_timbre: ClickTimbre::Rimshot,
+            start_bpm: None,
+            adaptive_step_bpm: 5,
+            adaptive_eval_bars: 2,
+            adaptive_down_threshold: 60.0,
+            adaptive_up_threshold: 85.0,
+            show_live_feedback: true,
+            ramp_end_bpm: None,
+            ramp_step_bpm: 5,
+            ramp_every_bars: 4,
+            adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
         };
         let plan = generate_session_plan(&config, Some(5));
         // Sequence: 1/4, 1/8T, 1/16, 1/8T, 1/4 -> 5 steps * 2 bars = 10 active bars in 1 block
@@ -387,5 +438,497 @@ mod tests {
         let weak = analytics.weak_spot.expect("expected weak spot");
         assert_eq!(weak.subdivision, Subdivision::Sixteenth);
         assert!(weak.min_bpm <= 130 && weak.max_bpm >= 130);
+    }
+
+    #[test]
+    fn live_metronome_applies_bpm_change_on_bar_boundary() {
+        let sr = 48_000;
+        let mut metro = LiveMetronome::new(
+            sr,
+            120,
+            4,
+            vec![0, 1, 2, 3],
+            GapClickMode::Off,
+            Subdivision::Quarter,
+            ClickTimbre::Sine,
+            1, // 1 bar count-in
+        );
+
+        let mut events = Vec::new();
+        // Run for ~8 seconds to cover initial count-in + active bar 1 + transition count-in + active bar 2
+        for _ in 0..(sr * 8) {
+            let (_s, ev) = metro.next_sample();
+            if let Some(c) = ev {
+                // Request BPM change mid-bar on active bar 1, beat 1
+                if !c.is_count_in && c.bar_index == 1 && c.beat_in_bar == 1 {
+                    metro.set_pending_bpm(100);
+                }
+                events.push(c);
+            }
+        }
+
+        // First 4 clicks are initial count-in at 120 BPM
+        assert!(events.len() >= 14);
+        for c in &events[0..4] {
+            assert!(c.is_count_in);
+            assert_eq!(c.bpm, 120);
+        }
+        // Active bar 1 (beats 0..4) must stay at 120 BPM even though 100 was requested on beat 1
+        for c in &events[4..8] {
+            assert!(!c.is_count_in);
+            assert!(c.is_scored_downbeat);
+            assert_eq!(c.bpm, 120);
+        }
+        // Next bar (events 8..12) switches to 100 BPM with 1 bar of unscored transition count-in
+        for c in &events[8..12] {
+            assert_eq!(c.bpm, 100);
+            assert_eq!(c.block_index, 1);
+            assert!(c.is_count_in);
+            assert!(!c.is_scored_downbeat);
+            assert!(c.is_audible);
+        }
+        // After the 1-bar transition, scoring resumes at 100 BPM
+        assert_eq!(events[12].bpm, 100);
+        assert!(!events[12].is_count_in);
+        assert!(events[12].is_scored_downbeat);
+    }
+
+    #[test]
+    fn score_live_beat_matches_attack_accurately() {
+        let sr = 48_000;
+        let latency = 30.0;
+        let target_ms = 1000.0;
+        // Player hits -6 ms early -> audio arrives at 1000 + 30 - 6 = 1024 ms
+        let audio = make_pick_attack_signal(sr, 2.0, &[1024.0]);
+        let click = ClickEvent {
+            time_ms: target_ms,
+            active_elapsed_ms: 1000.0,
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            is_count_in: false,
+            is_accent: true,
+            is_audible: true,
+            is_scored_downbeat: true,
+            bpm: 100,
+            subdivision: Subdivision::Eighth,
+        };
+
+        let res = score_live_beat(
+            &audio,
+            sr,
+            &click,
+            latency,
+            10.0,
+            TransientDetectorConfig::default(),
+        );
+        assert!(res.is_hit, "expected hit, got {:?}", res);
+        let d = res.delta_ms.expect("expected delta");
+        assert!((d - (-6.0)).abs() < 2.0, "expected ~-6ms, got {d}");
+    }
+
+    #[test]
+    fn adaptive_tempo_controller_two_way_and_pause_protection() {
+        let mut ctrl = AdaptiveTempoController::new(
+            60,
+            140,
+            100,
+            5,
+            1,
+            4,
+            60.0,
+            85.0,
+            AdaptiveStrategy::SpeedTrainer,
+        );
+
+        let make_beat = |bpm: u16, is_hit: bool, is_missed: bool| BeatResult {
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            bpm,
+            subdivision: Subdivision::Quarter,
+            target_ms: 0.0,
+            detected_ms: if is_missed { None } else { Some(0.0) },
+            delta_ms: if is_missed { None } else if is_hit { Some(2.0) } else { Some(25.0) },
+            is_hit,
+            is_missed,
+            is_audible: true,
+        };
+
+        // 1. All missed (player paused) -> Paused, BPM stays 100
+        let mut dec = None;
+        for _ in 0..4 {
+            dec = ctrl.push_beat(make_beat(100, false, true));
+        }
+        assert_eq!(dec, Some(AdaptiveDecision::Paused { bpm: 100 }));
+        assert_eq!(ctrl.current_bpm(), 100);
+
+        // 2. Poor accuracy (1/4 = 25% < 60%) -> SlowDown 100 -> 95
+        for i in 0..4 {
+            dec = ctrl.push_beat(make_beat(100, i == 0, false));
+        }
+        assert_eq!(
+            dec,
+            Some(AdaptiveDecision::SlowDown {
+                from: 100,
+                to: 95,
+                hit_rate: 25.0
+            })
+        );
+        assert_eq!(ctrl.current_bpm(), 95);
+
+        // 3. Hysteresis (3/4 = 75%, between 60% and 85%) -> Hold at 95
+        for i in 0..4 {
+            dec = ctrl.push_beat(make_beat(95, i < 3, false));
+        }
+        assert_eq!(
+            dec,
+            Some(AdaptiveDecision::Hold {
+                bpm: 95,
+                hit_rate: 75.0
+            })
+        );
+
+        // 4. High accuracy (4/4 = 100% >= 85%) -> SpeedUp 95 -> 100
+        for _ in 0..4 {
+            dec = ctrl.push_beat(make_beat(95, true, false));
+        }
+        assert_eq!(
+            dec,
+            Some(AdaptiveDecision::SpeedUp {
+                from: 95,
+                to: 100,
+                hit_rate: 100.0
+            })
+        );
+        assert_eq!(ctrl.current_bpm(), 100);
+    }
+
+    #[test]
+    fn history_analytics_compares_practice_vs_exam() {
+        let mut tagged = Vec::new();
+        // Practice: 100% hit rate
+        for i in 0..8 {
+            tagged.push((
+                TrainingMode::Practice,
+                BeatResult {
+                    block_index: 0,
+                    bar_index: 1,
+                    beat_in_bar: (i % 4) as u8,
+                    bpm: 90,
+                    subdivision: Subdivision::Quarter,
+                    target_ms: i as f64 * 600.0,
+                    detected_ms: Some(i as f64 * 600.0 + 1.0),
+                    delta_ms: Some(1.0),
+                    is_hit: true,
+                    is_missed: false,
+                    is_audible: true,
+                },
+            ));
+        }
+        // Exam: 50% hit rate
+        for i in 0..8 {
+            tagged.push((
+                TrainingMode::RandomBlocks,
+                BeatResult {
+                    block_index: 0,
+                    bar_index: 1,
+                    beat_in_bar: (i % 4) as u8,
+                    bpm: 110,
+                    subdivision: Subdivision::Quarter,
+                    target_ms: i as f64 * 545.0,
+                    detected_ms: Some(i as f64 * 545.0 + if i % 2 == 0 { 2.0 } else { -18.0 }),
+                    delta_ms: Some(if i % 2 == 0 { 2.0 } else { -18.0 }),
+                    is_hit: i % 2 == 0,
+                    is_missed: false,
+                    is_audible: true,
+                },
+            ));
+        }
+
+        let trend = vec![
+            SessionTrendPoint {
+                session_id: 1,
+                started_at: "2026-12-04T00:00:00Z".into(),
+                training_mode: TrainingMode::Practice,
+                hit_rate: 100.0,
+                mean_offset_ms: Some(1.0),
+                std_dev_ms: Some(0.0),
+                total_beats: 8,
+            },
+            SessionTrendPoint {
+                session_id: 2,
+                started_at: "2026-12-04T01:00:00Z".into(),
+                training_mode: TrainingMode::RandomBlocks,
+                hit_rate: 50.0,
+                mean_offset_ms: Some(-8.0),
+                std_dev_ms: Some(10.0),
+                total_beats: 8,
+            },
+        ];
+
+        let analytics = compute_history_analytics_with_modes(trend, &tagged);
+        let cmp = analytics.practice_vs_exam.expect("expected practice vs exam comparison");
+        assert_eq!(cmp.practice_sessions, 1);
+        assert_eq!(cmp.exam_sessions, 1);
+        assert!(cmp.practice.hit_rate > 99.0);
+        assert!((cmp.exam.hit_rate - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn adaptive_controller_rebounds_up_when_slowing_down_worsens_accuracy() {
+        let mut ctrl = AdaptiveTempoController::new(
+            60,
+            140,
+            80,
+            5,
+            1,
+            4,
+            60.0,
+            85.0,
+            AdaptiveStrategy::SpeedTrainer,
+        );
+        let make_beat = |bpm: u16, is_hit: bool| BeatResult {
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            bpm,
+            subdivision: Subdivision::Quarter,
+            target_ms: 0.0,
+            detected_ms: Some(0.0),
+            delta_ms: Some(if is_hit { 2.0 } else { 25.0 }),
+            is_hit,
+            is_missed: false,
+            is_audible: true,
+        };
+
+        // Window 1 at 80 BPM: 50% (2/4) -> slows down to 75 BPM
+        let mut dec = None;
+        for i in 0..4 {
+            dec = ctrl.push_beat(make_beat(80, i < 2));
+        }
+        assert_eq!(
+            dec,
+            Some(AdaptiveDecision::SlowDown {
+                from: 80,
+                to: 75,
+                hit_rate: 50.0
+            })
+        );
+
+        // Window 2 at 75 BPM: worse accuracy 25% (1/4) -> smart rebound up to 85 BPM!
+        for i in 0..4 {
+            dec = ctrl.push_beat(make_beat(75, i == 0));
+        }
+        assert_eq!(
+            dec,
+            Some(AdaptiveDecision::ReboundUp {
+                from: 75,
+                to: 85,
+                hit_rate: 25.0,
+                prev_hit_rate: 50.0
+            })
+        );
+        assert_eq!(ctrl.current_bpm(), 85);
+    }
+
+    #[test]
+    fn ramp_controller_supports_up_and_down_and_clamps_at_target() {
+        let mut up = RampController::new(90, 102, 5, 2);
+        assert_eq!(up.on_bar_completed(), None);
+        assert_eq!(up.on_bar_completed(), Some(95));
+        assert_eq!(up.on_bar_completed(), None);
+        assert_eq!(up.on_bar_completed(), Some(100));
+        assert_eq!(up.on_bar_completed(), None);
+        assert_eq!(up.on_bar_completed(), Some(102));
+        assert!(up.is_at_target());
+        assert_eq!(up.on_bar_completed(), None);
+
+        let mut down = RampController::new(100, 92, 5, 1);
+        assert_eq!(down.on_bar_completed(), Some(95));
+        assert_eq!(down.on_bar_completed(), Some(92));
+        assert!(down.is_at_target());
+        assert_eq!(down.on_bar_completed(), None);
+    }
+
+    #[test]
+    fn thirty_second_triplet_subdivision_math() {
+        assert_eq!(Subdivision::from_label("1/32T"), Some(Subdivision::ThirtySecondTriplet));
+        assert_eq!(Subdivision::ThirtySecondTriplet.notes_per_quarter(), 12.0);
+        // At 120 BPM (500 ms quarter), 1/32T is 500 / 12 ≈ 41.67 ms
+        let dur = Subdivision::ThirtySecondTriplet.note_duration_ms(120);
+        assert!((dur - 41.6667).abs() < 0.01);
+    }
+
+    #[test]
+    fn adaptive_sweet_spot_locks_comfortable_tempo_without_speeding_up() {
+        let mut ctrl = AdaptiveTempoController::new(
+            60,
+            140,
+            95,
+            5,
+            1,
+            4,
+            60.0,
+            85.0,
+            AdaptiveStrategy::SweetSpot,
+        );
+        let beat = BeatResult {
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            bpm: 95,
+            subdivision: Subdivision::Quarter,
+            target_ms: 0.0,
+            detected_ms: Some(0.0),
+            delta_ms: Some(1.0),
+            is_hit: true,
+            is_missed: false,
+            is_audible: true,
+        };
+        let mut dec = None;
+        for _ in 0..4 {
+            dec = ctrl.push_beat(beat.clone());
+        }
+        assert_eq!(
+            dec,
+            Some(AdaptiveDecision::Hold {
+                bpm: 95,
+                hit_rate: 100.0
+            })
+        );
+        assert_eq!(ctrl.current_bpm(), 95);
+    }
+
+    #[test]
+    fn gamification_counts_only_exam_sessions_for_streaks_and_trophies() {
+        let sessions = vec![
+            // Practice session should be completely ignored for exam streak & trophies
+            ExamSessionSnapshot {
+                date_ymd: "2026-12-04".into(),
+                training_mode: TrainingMode::Practice,
+                min_bpm: 150,
+                max_bpm: 150,
+                tolerance_ms: 5.0,
+                hit_rate: 100.0,
+                total_beats: 64,
+                hits: 64,
+                silent_beats: 32,
+                silent_hits: 32,
+                fast_sub_beats: 32,
+                fast_sub_hits: 32,
+            },
+            // 3 consecutive days of exam sessions (Dec 2, 3, 4)
+            ExamSessionSnapshot {
+                date_ymd: "2026-12-02".into(),
+                training_mode: TrainingMode::RandomBlocks,
+                min_bpm: 90,
+                max_bpm: 120,
+                tolerance_ms: 10.0,
+                hit_rate: 55.0,
+                total_beats: 32,
+                hits: 18,
+                silent_beats: 0,
+                silent_hits: 0,
+                fast_sub_beats: 0,
+                fast_sub_hits: 0,
+            },
+            ExamSessionSnapshot {
+                date_ymd: "2026-12-03".into(),
+                training_mode: TrainingMode::Pyramid,
+                min_bpm: 100,
+                max_bpm: 100,
+                tolerance_ms: 10.0,
+                hit_rate: 88.0,
+                total_beats: 40,
+                hits: 35,
+                silent_beats: 0,
+                silent_hits: 0,
+                fast_sub_beats: 0,
+                fast_sub_hits: 0,
+            },
+            ExamSessionSnapshot {
+                date_ymd: "2026-12-04".into(),
+                training_mode: TrainingMode::RandomBlocks,
+                min_bpm: 120,
+                max_bpm: 150,
+                tolerance_ms: 7.0,
+                hit_rate: 92.0,
+                total_beats: 50,
+                hits: 46,
+                silent_beats: 20,
+                silent_hits: 18,
+                fast_sub_beats: 20,
+                fast_sub_hits: 16,
+            },
+        ];
+
+        let summary = compute_gamification(&sessions, "2026-12-04");
+        assert_eq!(summary.streak.current_streak_days, 3);
+        assert_eq!(summary.streak.best_streak_days, 3);
+        assert!(summary.streak.practiced_today);
+        assert_eq!(summary.streak.exam_sessions_count, 3);
+        assert_eq!(summary.streak.last_14_days.len(), 14);
+
+        let is_unlocked = |id: &str| {
+            summary
+                .trophies
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.unlocked)
+                .unwrap_or(false)
+        };
+        assert!(is_unlocked("first_exam"));
+        assert!(is_unlocked("first_bonk"));
+        assert!(is_unlocked("no_bonk"));
+        assert!(is_unlocked("pocket_doge"));
+        assert!(is_unlocked("pyramid_pharaoh"));
+        assert!(is_unlocked("metronome_zen"));
+        assert!(is_unlocked("streak_3"));
+        assert!(is_unlocked("sniper_shiba"));
+        assert!(is_unlocked("shred_doge"));
+        assert!(is_unlocked("swole_doge"));
+        assert!(!is_unlocked("streak_7"));
+        assert!(!is_unlocked("veteran_1000"));
+    }
+
+    #[test]
+    fn seven_eight_time_signature_halves_beat_interval_and_counts_7_beats_per_bar() {
+        let config = SessionConfig {
+            min_bpm: 120,
+            max_bpm: 120,
+            duration_sec: 10,
+            subdivisions: vec![Subdivision::Eighth],
+            tolerance_ms: 10.0,
+            beats_per_bar: 7,
+            beat_unit: 8,
+            active_click_beats: None,
+            min_active_bars: 4,
+            max_active_bars: 4,
+            noise_floor_db: -48.0,
+            detector_sensitivity: 1.8,
+            gap_click: GapClickMode::Off,
+            training_mode: TrainingMode::RandomBlocks,
+            pyramid_bars_per_step: 2,
+            click_timbre: ClickTimbre::Sine,
+            start_bpm: None,
+            adaptive_step_bpm: 5,
+            adaptive_eval_bars: 2,
+            adaptive_down_threshold: 60.0,
+            adaptive_up_threshold: 85.0,
+            show_live_feedback: true,
+            ramp_end_bpm: None,
+            ramp_step_bpm: 5,
+            ramp_every_bars: 4,
+            adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+        };
+        let plan = generate_session_plan(&config, Some(99));
+        // At 120 BPM with beat_unit=8, each 8th-note beat is 250 ms
+        assert!(plan.clicks.len() >= 14);
+        let dt = plan.clicks[1].time_ms - plan.clicks[0].time_ms;
+        assert!((dt - 250.0).abs() < 0.01, "expected 250ms per 1/8 beat, got {dt}");
+        // Count-in has 2 bars * 7 beats = 14 clicks
+        let ci_count = plan.clicks.iter().filter(|c| c.block_index == 0 && c.is_count_in).count();
+        assert_eq!(ci_count, 14);
     }
 }

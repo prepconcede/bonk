@@ -14,10 +14,12 @@ pub enum Subdivision {
     SixteenthTriplet,
     #[serde(rename = "1/32")]
     ThirtySecond,
+    #[serde(rename = "1/32T")]
+    ThirtySecondTriplet,
 }
 
 impl Subdivision {
-    pub fn all() -> [Subdivision; 6] {
+    pub fn all() -> [Subdivision; 7] {
         [
             Subdivision::Quarter,
             Subdivision::Eighth,
@@ -25,6 +27,7 @@ impl Subdivision {
             Subdivision::Sixteenth,
             Subdivision::SixteenthTriplet,
             Subdivision::ThirtySecond,
+            Subdivision::ThirtySecondTriplet,
         ]
     }
 
@@ -36,6 +39,7 @@ impl Subdivision {
             Subdivision::Sixteenth => "1/16",
             Subdivision::SixteenthTriplet => "1/16T",
             Subdivision::ThirtySecond => "1/32",
+            Subdivision::ThirtySecondTriplet => "1/32T",
         }
     }
 
@@ -47,6 +51,7 @@ impl Subdivision {
             Subdivision::Sixteenth => 4.0,
             Subdivision::SixteenthTriplet => 6.0,
             Subdivision::ThirtySecond => 8.0,
+            Subdivision::ThirtySecondTriplet => 12.0,
         }
     }
 
@@ -63,6 +68,7 @@ impl Subdivision {
             "1/16" => Some(Subdivision::Sixteenth),
             "1/16T" => Some(Subdivision::SixteenthTriplet),
             "1/32" => Some(Subdivision::ThirtySecond),
+            "1/32T" => Some(Subdivision::ThirtySecondTriplet),
             _ => None,
         }
     }
@@ -84,6 +90,50 @@ pub enum TrainingMode {
     #[default]
     RandomBlocks,
     Pyramid,
+    Practice,
+    Adaptive,
+    TempoRamp,
+}
+
+impl TrainingMode {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            TrainingMode::RandomBlocks => "randomBlocks",
+            TrainingMode::Pyramid => "pyramid",
+            TrainingMode::Practice => "practice",
+            TrainingMode::Adaptive => "adaptive",
+            TrainingMode::TempoRamp => "tempoRamp",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "pyramid" => TrainingMode::Pyramid,
+            "practice" => TrainingMode::Practice,
+            "adaptive" => TrainingMode::Adaptive,
+            "tempoRamp" => TrainingMode::TempoRamp,
+            _ => TrainingMode::RandomBlocks,
+        }
+    }
+
+    pub fn is_continuous_live(self) -> bool {
+        matches!(
+            self,
+            TrainingMode::Practice | TrainingMode::Adaptive | TrainingMode::TempoRamp
+        )
+    }
+
+    pub fn is_exam(self) -> bool {
+        matches!(self, TrainingMode::RandomBlocks | TrainingMode::Pyramid)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdaptiveStrategy {
+    #[default]
+    SpeedTrainer,
+    SweetSpot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -106,6 +156,9 @@ pub struct SessionConfig {
     pub tolerance_ms: f64,
     #[serde(default = "default_beats_per_bar")]
     pub beats_per_bar: u8,
+    /// Time signature denominator: 4 (quarter-note beat) or 8 (eighth-note beat, e.g. 7/8)
+    #[serde(default = "default_beat_unit")]
+    pub beat_unit: u8,
     /// 0-based beat indices that play audibly during active bars (None = all beats; Some([]) = silent)
     #[serde(default)]
     pub active_click_beats: Option<Vec<u8>>,
@@ -128,9 +181,46 @@ pub struct SessionConfig {
     pub pyramid_bars_per_step: u8,
     #[serde(default)]
     pub click_timbre: ClickTimbre,
+    /// Starting BPM for Practice / Adaptive modes (defaults to min_bpm if None)
+    #[serde(default)]
+    pub start_bpm: Option<u16>,
+    /// BPM adjustment step in Adaptive mode (default 5)
+    #[serde(default = "default_adaptive_step_bpm")]
+    pub adaptive_step_bpm: u16,
+    /// Number of bars per evaluation window in Adaptive mode (default 2)
+    #[serde(default = "default_adaptive_eval_bars")]
+    pub adaptive_eval_bars: u8,
+    /// Hit-rate (%) below which Adaptive mode slows down (default 60.0)
+    #[serde(default = "default_adaptive_down_threshold")]
+    pub adaptive_down_threshold: f64,
+    /// Hit-rate (%) at or above which Adaptive mode speeds up (default 85.0)
+    #[serde(default = "default_adaptive_up_threshold")]
+    pub adaptive_up_threshold: f64,
+    /// Show real-time timing deviation meter during the session (default true)
+    #[serde(default = "default_true")]
+    pub show_live_feedback: bool,
+    /// Target end BPM for TempoRamp mode (may be higher for ramp-up or lower for ramp-down)
+    #[serde(default)]
+    pub ramp_end_bpm: Option<u16>,
+    /// BPM step size for TempoRamp mode (default 5)
+    #[serde(default = "default_adaptive_step_bpm")]
+    pub ramp_step_bpm: u16,
+    /// Bars per step in TempoRamp mode (default 4)
+    #[serde(default = "default_ramp_every_bars")]
+    pub ramp_every_bars: u8,
+    /// Strategy for Adaptive mode: SpeedTrainer (push higher) or SweetSpot (find & lock best tempo)
+    #[serde(default)]
+    pub adaptive_strategy: AdaptiveStrategy,
+}
+
+fn default_ramp_every_bars() -> u8 {
+    4
 }
 
 fn default_beats_per_bar() -> u8 {
+    4
+}
+fn default_beat_unit() -> u8 {
     4
 }
 fn default_min_active_bars() -> u8 {
@@ -147,6 +237,18 @@ fn default_detector_sensitivity() -> f32 {
 }
 fn default_pyramid_bars_per_step() -> u8 {
     2
+}
+fn default_adaptive_step_bpm() -> u16 {
+    5
+}
+fn default_adaptive_eval_bars() -> u8 {
+    2
+}
+fn default_adaptive_down_threshold() -> f64 {
+    60.0
+}
+fn default_adaptive_up_threshold() -> f64 {
+    85.0
 }
 fn default_true() -> bool {
     true
@@ -264,6 +366,8 @@ pub struct SessionReport {
     pub min_bpm: u16,
     pub max_bpm: u16,
     pub tolerance_ms: f64,
+    #[serde(default)]
+    pub training_mode: TrainingMode,
     pub hit_rate: f64,
     pub mean_offset_ms: Option<f64>,
     pub std_dev_ms: Option<f64>,
@@ -294,6 +398,8 @@ pub struct WaveformSlice {
 pub struct SessionTrendPoint {
     pub session_id: i64,
     pub started_at: String,
+    #[serde(default)]
+    pub training_mode: TrainingMode,
     pub hit_rate: f64,
     pub mean_offset_ms: Option<f64>,
     pub std_dev_ms: Option<f64>,
@@ -329,6 +435,15 @@ pub struct WeakSpotRecommendation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PracticeVsExamComparison {
+    pub practice: GroupTimingStats,
+    pub exam: GroupTimingStats,
+    pub practice_sessions: usize,
+    pub exam_sessions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HistoryAnalytics {
     pub sessions_analyzed: usize,
     pub total_beats: usize,
@@ -337,4 +452,6 @@ pub struct HistoryAnalytics {
     pub bar_drift: Option<BarDriftStats>,
     pub audible_stats: Option<AudibilityComparison>,
     pub weak_spot: Option<WeakSpotRecommendation>,
+    #[serde(default)]
+    pub practice_vs_exam: Option<PracticeVsExamComparison>,
 }

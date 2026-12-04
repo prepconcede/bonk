@@ -2,8 +2,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rhythm_core::{
-    build_report, compute_history_analytics, BeatResult, HistoryAnalytics, SessionPlan,
-    SessionReport, SessionTrendPoint, Subdivision,
+    build_report, compute_gamification, compute_history_analytics_with_modes, BeatResult,
+    ExamSessionSnapshot, GamificationSummary, HistoryAnalytics, SessionPlan, SessionReport,
+    SessionTrendPoint, Subdivision, TrainingMode,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,8 @@ pub struct SessionSummary {
     pub min_bpm: u16,
     pub max_bpm: u16,
     pub tolerance_ms: f64,
+    #[serde(default)]
+    pub training_mode: TrainingMode,
     pub hit_rate: f64,
     pub mean_offset_ms: Option<f64>,
     pub std_dev_ms: Option<f64>,
@@ -62,6 +65,7 @@ impl Database {
                 min_bpm INTEGER NOT NULL,
                 max_bpm INTEGER NOT NULL,
                 tolerance_ms REAL NOT NULL,
+                training_mode TEXT NOT NULL DEFAULT 'randomBlocks',
                 hit_rate REAL NOT NULL,
                 mean_offset_ms REAL,
                 std_dev_ms REAL,
@@ -106,6 +110,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE beat_events ADD COLUMN is_audible INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN training_mode TEXT NOT NULL DEFAULT 'randomBlocks'",
             [],
         );
         Ok(())
@@ -154,9 +162,9 @@ impl Database {
         tx.execute(
             r#"
             INSERT INTO sessions (
-                started_at, duration_sec, min_bpm, max_bpm, tolerance_ms,
+                started_at, duration_sec, min_bpm, max_bpm, tolerance_ms, training_mode,
                 hit_rate, mean_offset_ms, std_dev_ms, total_beats, missed_beats
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             "#,
             params![
                 report.started_at,
@@ -164,6 +172,7 @@ impl Database {
                 report.min_bpm,
                 report.max_bpm,
                 report.tolerance_ms,
+                report.training_mode.as_db_str(),
                 report.hit_rate,
                 report.mean_offset_ms,
                 report.std_dev_ms,
@@ -229,7 +238,7 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT id, started_at, duration_sec, min_bpm, max_bpm, tolerance_ms,
+                SELECT id, started_at, duration_sec, min_bpm, max_bpm, tolerance_ms, training_mode,
                        hit_rate, mean_offset_ms, std_dev_ms, total_beats, missed_beats
                 FROM sessions
                 ORDER BY id DESC
@@ -240,6 +249,7 @@ impl Database {
 
         let rows = stmt
             .query_map([], |row| {
+                let mode_str: String = row.get(6)?;
                 Ok(SessionSummary {
                     id: row.get(0)?,
                     started_at: row.get(1)?,
@@ -247,11 +257,12 @@ impl Database {
                     min_bpm: row.get(3)?,
                     max_bpm: row.get(4)?,
                     tolerance_ms: row.get(5)?,
-                    hit_rate: row.get(6)?,
-                    mean_offset_ms: row.get(7)?,
-                    std_dev_ms: row.get(8)?,
-                    total_beats: row.get::<_, i64>(9)? as usize,
-                    missed_beats: row.get::<_, i64>(10)? as usize,
+                    training_mode: TrainingMode::from_db_str(&mode_str),
+                    hit_rate: row.get(7)?,
+                    mean_offset_ms: row.get(8)?,
+                    std_dev_ms: row.get(9)?,
+                    total_beats: row.get::<_, i64>(10)? as usize,
+                    missed_beats: row.get::<_, i64>(11)? as usize,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -268,21 +279,23 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT started_at, duration_sec, min_bpm, max_bpm, tolerance_ms
+                SELECT started_at, duration_sec, min_bpm, max_bpm, tolerance_ms, training_mode
                 FROM sessions WHERE id = ?1
                 "#,
             )
             .map_err(|e| e.to_string())?;
 
-        let header: Result<(String, f64, u16, u16, f64), _> = stmt.query_row(params![session_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        });
+        let header: Result<(String, f64, u16, u16, f64, String), _> =
+            stmt.query_row(params![session_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            });
 
-        let (started_at, duration_sec, min_bpm, max_bpm, tolerance_ms) = match header {
+        let (started_at, duration_sec, min_bpm, max_bpm, tolerance_ms, mode_str) = match header {
             Ok(h) => h,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
+        let training_mode = TrainingMode::from_db_str(&mode_str);
 
         let mut b_stmt = conn
             .prepare(
@@ -328,6 +341,7 @@ impl Database {
             min_bpm,
             max_bpm,
             tolerance_ms,
+            training_mode,
             beats,
         )))
     }
@@ -341,12 +355,12 @@ impl Database {
 
     pub fn get_history_analytics(&self, limit_sessions: usize) -> Result<HistoryAnalytics, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let lim = limit_sessions.clamp(1, 50) as i64;
+        let lim = limit_sessions.clamp(1, 100) as i64;
 
         let mut s_stmt = conn
             .prepare(
                 r#"
-                SELECT id, started_at, hit_rate, mean_offset_ms, std_dev_ms, total_beats
+                SELECT id, started_at, training_mode, hit_rate, mean_offset_ms, std_dev_ms, total_beats
                 FROM sessions
                 ORDER BY id DESC
                 LIMIT ?1
@@ -356,13 +370,15 @@ impl Database {
 
         let s_rows = s_stmt
             .query_map(params![lim], |row| {
+                let mode_str: String = row.get(2)?;
                 Ok(SessionTrendPoint {
                     session_id: row.get(0)?,
                     started_at: row.get(1)?,
-                    hit_rate: row.get(2)?,
-                    mean_offset_ms: row.get(3)?,
-                    std_dev_ms: row.get(4)?,
-                    total_beats: row.get::<_, i64>(5)? as usize,
+                    training_mode: TrainingMode::from_db_str(&mode_str),
+                    hit_rate: row.get(3)?,
+                    mean_offset_ms: row.get(4)?,
+                    std_dev_ms: row.get(5)?,
+                    total_beats: row.get::<_, i64>(6)? as usize,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -375,48 +391,112 @@ impl Database {
         trend.reverse();
 
         if trend.is_empty() {
-            return Ok(compute_history_analytics(trend, &[]));
+            return Ok(compute_history_analytics_with_modes(trend, &[]));
         }
 
         let mut b_stmt = conn
             .prepare(
                 r#"
-                SELECT block_index, bar_index, beat_in_bar, bpm, subdivision, target_ms,
-                       detected_ms, delta_ms, is_hit, is_missed, is_audible
-                FROM beat_events
-                WHERE session_id IN (
+                SELECT s.training_mode, b.block_index, b.bar_index, b.beat_in_bar, b.bpm, b.subdivision,
+                       b.target_ms, b.detected_ms, b.delta_ms, b.is_hit, b.is_missed, b.is_audible
+                FROM beat_events b
+                JOIN sessions s ON s.id = b.session_id
+                WHERE b.session_id IN (
                     SELECT id FROM sessions ORDER BY id DESC LIMIT ?1
                 )
-                ORDER BY id ASC
+                ORDER BY b.id ASC
                 "#,
             )
             .map_err(|e| e.to_string())?;
 
         let b_rows = b_stmt
             .query_map(params![lim], |row| {
-                let sub_str: String = row.get(4)?;
+                let mode_str: String = row.get(0)?;
+                let sub_str: String = row.get(5)?;
                 let sub = Subdivision::from_label(&sub_str).unwrap_or(Subdivision::Quarter);
-                Ok(BeatResult {
-                    block_index: row.get::<_, i64>(0)? as usize,
-                    bar_index: row.get(1)?,
-                    beat_in_bar: row.get(2)?,
-                    bpm: row.get(3)?,
-                    subdivision: sub,
-                    target_ms: row.get(5)?,
-                    detected_ms: row.get(6)?,
-                    delta_ms: row.get(7)?,
-                    is_hit: row.get::<_, i64>(8)? != 0,
-                    is_missed: row.get::<_, i64>(9)? != 0,
-                    is_audible: row.get::<_, i64>(10)? != 0,
+                Ok((
+                    TrainingMode::from_db_str(&mode_str),
+                    BeatResult {
+                        block_index: row.get::<_, i64>(1)? as usize,
+                        bar_index: row.get(2)?,
+                        beat_in_bar: row.get(3)?,
+                        bpm: row.get(4)?,
+                        subdivision: sub,
+                        target_ms: row.get(6)?,
+                        detected_ms: row.get(7)?,
+                        delta_ms: row.get(8)?,
+                        is_hit: row.get::<_, i64>(9)? != 0,
+                        is_missed: row.get::<_, i64>(10)? != 0,
+                        is_audible: row.get::<_, i64>(11)? != 0,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut beats_with_mode = Vec::new();
+        for r in b_rows {
+            beats_with_mode.push(r.map_err(|e| e.to_string())?);
+        }
+
+        Ok(compute_history_analytics_with_modes(trend, &beats_with_mode))
+    }
+
+    pub fn get_gamification_summary(&self) -> Result<GamificationSummary, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT
+                    s.started_at,
+                    s.training_mode,
+                    s.min_bpm,
+                    s.max_bpm,
+                    s.tolerance_ms,
+                    s.hit_rate,
+                    s.total_beats,
+                    COALESCE(SUM(CASE WHEN b.is_hit = 1 THEN 1 ELSE 0 END), 0) AS hits,
+                    COALESCE(SUM(CASE WHEN b.is_audible = 0 THEN 1 ELSE 0 END), 0) AS silent_beats,
+                    COALESCE(SUM(CASE WHEN b.is_audible = 0 AND b.is_hit = 1 THEN 1 ELSE 0 END), 0) AS silent_hits,
+                    COALESCE(SUM(CASE WHEN b.subdivision IN ('1/32', '1/32T') THEN 1 ELSE 0 END), 0) AS fast_beats,
+                    COALESCE(SUM(CASE WHEN b.subdivision IN ('1/32', '1/32T') AND b.is_hit = 1 THEN 1 ELSE 0 END), 0) AS fast_hits
+                FROM sessions s
+                LEFT JOIN beat_events b ON b.session_id = s.id
+                GROUP BY s.id
+                ORDER BY s.id ASC
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let started_at: String = row.get(0)?;
+                let date_ymd = chrono::DateTime::parse_from_rfc3339(&started_at)
+                    .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|_| started_at.chars().take(10).collect());
+                let mode_str: String = row.get(1)?;
+                Ok(ExamSessionSnapshot {
+                    date_ymd,
+                    training_mode: TrainingMode::from_db_str(&mode_str),
+                    min_bpm: row.get(2)?,
+                    max_bpm: row.get(3)?,
+                    tolerance_ms: row.get(4)?,
+                    hit_rate: row.get(5)?,
+                    total_beats: row.get::<_, i64>(6)? as usize,
+                    hits: row.get::<_, i64>(7)? as usize,
+                    silent_beats: row.get::<_, i64>(8)? as usize,
+                    silent_hits: row.get::<_, i64>(9)? as usize,
+                    fast_sub_beats: row.get::<_, i64>(10)? as usize,
+                    fast_sub_hits: row.get::<_, i64>(11)? as usize,
                 })
             })
             .map_err(|e| e.to_string())?;
 
-        let mut beats = Vec::new();
-        for r in b_rows {
-            beats.push(r.map_err(|e| e.to_string())?);
+        let mut snapshots = Vec::new();
+        for r in rows {
+            snapshots.push(r.map_err(|e| e.to_string())?);
         }
 
-        Ok(compute_history_analytics(trend, &beats))
+        let today_ymd = chrono::Local::now().format("%Y-%m-%d").to_string();
+        Ok(compute_gamification(&snapshots, &today_ymd))
     }
 }

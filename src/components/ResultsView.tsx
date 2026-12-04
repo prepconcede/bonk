@@ -1,14 +1,17 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SessionReport, WaveformSlice } from "../types";
+import { SessionReport, trainingModeLabel, Trophy, WaveformSlice } from "../types";
 import { TimingChart } from "./TimingChart";
 import { BonkMascot, BonkMood } from "./BonkMascot";
+import { TrophyIcon } from "./TrophyIcon";
 
 interface ResultsViewProps {
   report: SessionReport;
   selectedOutput: string;
+  newlyUnlocked?: Trophy[];
   onNewSession: () => void;
   onRepeatSession: () => void;
+  onOpenTrophies?: () => void;
 }
 
 function formatOffset(ms: number | null): string {
@@ -119,8 +122,10 @@ const MiniWaveform: React.FC<{ slice: WaveformSlice; isHit: boolean }> = ({ slic
 export const ResultsView: React.FC<ResultsViewProps> = ({
   report: initialReport,
   selectedOutput,
+  newlyUnlocked = [],
   onNewSession,
   onRepeatSession,
+  onOpenTrophies,
 }) => {
   const [report, setReport] = useState<SessionReport>(initialReport);
   const [hasAudio, setHasAudio] = useState<boolean>(false);
@@ -211,18 +216,44 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const hitColor =
     report.hitRate >= 80 ? "text-good" : report.hitRate >= 55 ? "text-warn" : "text-bad";
 
-  const bonkMood: BonkMood =
-    report.hitRate < 65 ? "bonk" : report.hitRate < 85 ? "watch" : "approved";
+  const isPractice = report.trainingMode === "practice";
+  const isAdaptive = report.trainingMode === "adaptive";
+  const isRamp = report.trainingMode === "tempoRamp";
+  const bonkMood: BonkMood = isPractice
+    ? report.hitRate >= 85
+      ? "approved"
+      : "watch"
+    : report.hitRate < 65
+    ? "bonk"
+    : report.hitRate < 85
+    ? "watch"
+    : "approved";
   const missedRatio = report.totalBeats > 0 ? report.missedBeats / report.totalBeats : 0;
+  const bpmLabel =
+    report.minBpm === report.maxBpm
+      ? `${report.minBpm} BPM`
+      : `${report.minBpm}–${report.maxBpm} BPM`;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div className="row-between">
         <div>
-          <h2 style={{ fontSize: 18 }}>Итоги тренировки</h2>
+          <div className="row" style={{ gap: 8 }}>
+            <h2 style={{ fontSize: 18 }}>
+              {isPractice
+                ? "Итоги спокойной практики"
+                : isAdaptive
+                ? "Итоги адаптивной сессии"
+                : isRamp
+                ? "Итоги рамп-сессии"
+                : "Итоги тренировки"}
+            </h2>
+            <span className={`mode-badge mode-${report.trainingMode}`}>
+              {trainingModeLabel(report.trainingMode)}
+            </span>
+          </div>
           <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-            {report.minBpm}–{report.maxBpm} BPM · {Math.round(report.durationSec)} сек · допуск ±
-            {report.toleranceMs} мс
+            {bpmLabel} · {Math.round(report.durationSec)} сек · допуск ±{report.toleranceMs} мс
           </div>
         </div>
         <div className="row">
@@ -242,6 +273,41 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         missedRatio={missedRatio}
         triggerKey={`${report.id ?? report.startedAt}-${report.toleranceMs}`}
       />
+
+      {newlyUnlocked.length > 0 && (
+        <div className="card trophy-unlock-banner">
+          <div className="row-between" style={{ marginBottom: 10 }}>
+            <div className="card-title" style={{ marginBottom: 0, color: "#fbbf24" }}>
+              🏆 {newlyUnlocked.length === 1 ? "Открыт новый трофей!" : "Открыты новые трофеи!"}
+            </div>
+            {onOpenTrophies && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                onClick={onOpenTrophies}
+              >
+                Все трофеи →
+              </button>
+            )}
+          </div>
+          <div className="trophy-unlock-list">
+            {newlyUnlocked.map((t) => (
+              <div key={t.id} className="trophy-unlock-item">
+                <TrophyIcon id={t.id} unlocked size={42} />
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text)" }}>
+                    {t.title}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--shiba)" }}>
+                    {t.memeTag} · {t.description}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="grid-4">
         <div className="kpi-card">

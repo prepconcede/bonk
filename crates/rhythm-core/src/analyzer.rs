@@ -1,7 +1,8 @@
 use crate::models::{
     AudibilityComparison, BarDriftStats, BeatPositionStats, BeatResult, BpmBucketStats,
-    GroupTimingStats, HistoryAnalytics, SessionPlan, SessionReport, SessionTrendPoint,
-    Subdivision, SubdivisionStats, WaveformSlice, WeakSpotRecommendation,
+    GroupTimingStats, HistoryAnalytics, PracticeVsExamComparison, SessionPlan, SessionReport,
+    SessionTrendPoint, Subdivision, SubdivisionStats, TrainingMode, WaveformSlice,
+    WeakSpotRecommendation,
 };
 use crate::transient::{detect_onsets, DetectedOnset, TransientDetectorConfig};
 
@@ -133,6 +134,7 @@ pub fn analyze_with_detected_onsets(
 ) -> SessionReport {
     let max_time = played_until_ms.unwrap_or(plan.total_duration_ms + 1.0);
     let tolerance = plan.config.tolerance_ms.max(1.0);
+    let beat_unit_scale = 4.0 / (if plan.config.beat_unit == 8 { 8.0 } else { 4.0 });
 
     let mut beats: Vec<BeatResult> = Vec::new();
 
@@ -141,9 +143,9 @@ pub fn analyze_with_detected_onsets(
             continue;
         }
 
-        // Protected search radius: never wider than 45% of the active subdivision so 1/16 & 1/32
-        // notes right before beat 1 cannot be mistaken for beat 1.
-        let sub_ms = click.subdivision.note_duration_ms(click.bpm);
+        // Protected search radius: never wider than 45% of the active subdivision or beat interval
+        let beat_ms = (60_000.0 / (click.bpm.max(1) as f64)) * beat_unit_scale;
+        let sub_ms = click.subdivision.note_duration_ms(click.bpm).min(beat_ms);
         let search_radius_ms = (0.45 * sub_ms).min(100.0).max(tolerance + 5.0);
 
         let expected_audio_ms = click.time_ms + latency_offset_ms;
@@ -202,7 +204,7 @@ pub fn analyze_with_detected_onsets(
             .clicks
             .iter()
             .filter(|c| !c.is_count_in && c.time_ms <= limit_ms)
-            .map(|c| 60_000.0 / (c.bpm.max(1) as f64))
+            .map(|c| (60_000.0 / (c.bpm.max(1) as f64)) * beat_unit_scale)
             .sum::<f64>()
             / 1000.0,
         None => {
@@ -213,17 +215,27 @@ pub fn analyze_with_detected_onsets(
             }
         }
     };
+    let (rep_min_bpm, rep_max_bpm) = if plan.config.training_mode.is_continuous_live() && !beats.is_empty() {
+        let lo = beats.iter().map(|b| b.bpm).min().unwrap_or(plan.config.min_bpm);
+        let hi = beats.iter().map(|b| b.bpm).max().unwrap_or(plan.config.max_bpm);
+        (lo, hi)
+    } else {
+        (plan.config.min_bpm, plan.config.max_bpm)
+    };
+
     build_report(
         None,
         started_at,
         duration_sec,
-        plan.config.min_bpm,
-        plan.config.max_bpm,
+        rep_min_bpm,
+        rep_max_bpm,
         tolerance,
+        plan.config.training_mode,
         beats,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_report(
     id: Option<i64>,
     started_at: String,
@@ -231,6 +243,7 @@ pub fn build_report(
     min_bpm: u16,
     max_bpm: u16,
     tolerance_ms: f64,
+    training_mode: TrainingMode,
     mut beats: Vec<BeatResult>,
 ) -> SessionReport {
     for b in &mut beats {
@@ -264,6 +277,7 @@ pub fn build_report(
         min_bpm,
         max_bpm,
         tolerance_ms,
+        training_mode,
         hit_rate,
         mean_offset_ms,
         std_dev_ms,
@@ -315,6 +329,20 @@ pub fn compute_history_analytics(
     trend: Vec<SessionTrendPoint>,
     beats: &[BeatResult],
 ) -> HistoryAnalytics {
+    let tagged: Vec<(TrainingMode, BeatResult)> = beats
+        .iter()
+        .cloned()
+        .map(|b| (TrainingMode::RandomBlocks, b))
+        .collect();
+    compute_history_analytics_with_modes(trend, &tagged)
+}
+
+/// Computes aggregate practice analytics including Practice vs Exam comparison.
+pub fn compute_history_analytics_with_modes(
+    trend: Vec<SessionTrendPoint>,
+    beats_with_mode: &[(TrainingMode, BeatResult)],
+) -> HistoryAnalytics {
+    let beats: Vec<BeatResult> = beats_with_mode.iter().map(|(_, b)| b.clone()).collect();
     let sessions_analyzed = trend.len();
     let total_beats = beats.len();
 
@@ -333,12 +361,17 @@ pub fn compute_history_analytics(
         }
     }
 
-    // 2. Drift inside blocks: bars 1..=2 vs bars 5+
-    let early_group: Vec<&BeatResult> = beats
+    // 2. Drift inside blocks: bars 1..=2 vs bars 5+ (only meaningful for exam blocks)
+    let early_group: Vec<&BeatResult> = beats_with_mode
         .iter()
-        .filter(|b| b.bar_index >= 1 && b.bar_index <= 2)
+        .filter(|(m, b)| m.is_exam() && b.bar_index >= 1 && b.bar_index <= 2)
+        .map(|(_, b)| b)
         .collect();
-    let late_group: Vec<&BeatResult> = beats.iter().filter(|b| b.bar_index >= 5).collect();
+    let late_group: Vec<&BeatResult> = beats_with_mode
+        .iter()
+        .filter(|(m, b)| m.is_exam() && b.bar_index >= 5)
+        .map(|(_, b)| b)
+        .collect();
     let bar_drift = if early_group.len() >= 4 && late_group.len() >= 4 {
         Some(BarDriftStats {
             early_bars: compute_group_stats(&early_group),
@@ -349,9 +382,36 @@ pub fn compute_history_analytics(
     };
 
     // 3. Audible vs silent comparison across history
-    let audible_stats = compute_audibility_comparison(beats);
+    let audible_stats = compute_audibility_comparison(&beats);
 
-    // 4. Weak spot detection: worst subdivision (with >= 8 beats) + its weakest BPM range
+    // 4. Calm Practice vs Exam comparison
+    let practice_group: Vec<&BeatResult> = beats_with_mode
+        .iter()
+        .filter(|(m, _)| *m == TrainingMode::Practice)
+        .map(|(_, b)| b)
+        .collect();
+    let exam_group: Vec<&BeatResult> = beats_with_mode
+        .iter()
+        .filter(|(m, _)| m.is_exam())
+        .map(|(_, b)| b)
+        .collect();
+    let practice_sessions = trend
+        .iter()
+        .filter(|s| s.training_mode == TrainingMode::Practice)
+        .count();
+    let exam_sessions = trend.iter().filter(|s| s.training_mode.is_exam()).count();
+    let practice_vs_exam = if practice_group.len() >= 4 && exam_group.len() >= 4 {
+        Some(PracticeVsExamComparison {
+            practice: compute_group_stats(&practice_group),
+            exam: compute_group_stats(&exam_group),
+            practice_sessions,
+            exam_sessions,
+        })
+    } else {
+        None
+    };
+
+    // 5. Weak spot detection: worst subdivision (with >= 8 beats) + its weakest BPM range
     let mut weak_spot: Option<WeakSpotRecommendation> = None;
     let mut worst_sub: Option<(Subdivision, GroupTimingStats, Vec<&BeatResult>)> = None;
 
@@ -418,6 +478,7 @@ pub fn compute_history_analytics(
         bar_drift,
         audible_stats,
         weak_spot,
+        practice_vs_exam,
     }
 }
 

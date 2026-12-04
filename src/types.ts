@@ -1,10 +1,42 @@
-export type Subdivision = "1/4" | "1/8" | "1/8T" | "1/16" | "1/16T" | "1/32";
+export type Subdivision = "1/4" | "1/8" | "1/8T" | "1/16" | "1/16T" | "1/32" | "1/32T";
 
-export const ALL_SUBDIVISIONS: Subdivision[] = ["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"];
+export const ALL_SUBDIVISIONS: Subdivision[] = [
+  "1/4",
+  "1/8",
+  "1/8T",
+  "1/16",
+  "1/16T",
+  "1/32",
+  "1/32T",
+];
 
 export type GapClickMode = "off" | "twoOnTwoOff" | "threeOnOneOff" | "random";
-export type TrainingMode = "randomBlocks" | "pyramid";
+export type TrainingMode = "randomBlocks" | "pyramid" | "practice" | "adaptive" | "tempoRamp";
+export type AdaptiveStrategy = "speedTrainer" | "sweetSpot";
 export type ClickTimbre = "sine" | "woodblock" | "rimshot" | "hiHat";
+
+export function isExamMode(mode: TrainingMode): boolean {
+  return mode === "randomBlocks" || mode === "pyramid";
+}
+
+export function isLiveContinuousMode(mode: TrainingMode): boolean {
+  return mode === "practice" || mode === "adaptive" || mode === "tempoRamp";
+}
+
+export function trainingModeLabel(mode: TrainingMode): string {
+  switch (mode) {
+    case "randomBlocks":
+      return "Экзамен";
+    case "pyramid":
+      return "Пирамида";
+    case "practice":
+      return "Практика";
+    case "adaptive":
+      return "Адаптив";
+    case "tempoRamp":
+      return "Рамп";
+  }
+}
 
 export interface InputDeviceInfo {
   name: string;
@@ -31,6 +63,7 @@ export interface SessionConfig {
   subdivisions: Subdivision[];
   toleranceMs: number;
   beatsPerBar: number;
+  beatUnit: number;
   activeClickBeats: number[];
   minActiveBars: number;
   maxActiveBars: number;
@@ -40,6 +73,16 @@ export interface SessionConfig {
   trainingMode: TrainingMode;
   pyramidBarsPerStep: number;
   clickTimbre: ClickTimbre;
+  startBpm?: number;
+  adaptiveStepBpm: number;
+  adaptiveEvalBars: number;
+  adaptiveDownThreshold: number;
+  adaptiveUpThreshold: number;
+  showLiveFeedback: boolean;
+  rampEndBpm?: number;
+  rampStepBpm: number;
+  rampEveryBars: number;
+  adaptiveStrategy: AdaptiveStrategy;
 }
 
 export interface SessionPreset {
@@ -67,10 +110,28 @@ export interface SessionTickPayload {
   isCountIn: boolean;
   isAudible: boolean;
   bpm: number;
+  pendingBpm?: number | null;
   subdivision: Subdivision;
   nextSubdivision: Subdivision | null;
   elapsedMs: number;
   totalMs: number;
+  trainingMode: TrainingMode;
+}
+
+export interface LiveFeedbackPayload {
+  blockIndex: number;
+  barIndex: number;
+  beatInBar: number;
+  deltaMs: number | null;
+  isHit: boolean;
+  isMissed: boolean;
+  bpm: number;
+  toleranceMs: number;
+  rollingHitRate: number;
+  rollingMeanOffsetMs: number | null;
+  rollingCount: number;
+  adaptiveStatus: string | null;
+  pendingBpm: number | null;
 }
 
 export interface BeatResult {
@@ -129,6 +190,7 @@ export interface SessionReport {
   minBpm: number;
   maxBpm: number;
   toleranceMs: number;
+  trainingMode: TrainingMode;
   hitRate: number;
   meanOffsetMs: number | null;
   stdDevMs: number | null;
@@ -148,6 +210,7 @@ export interface SessionSummary {
   minBpm: number;
   maxBpm: number;
   toleranceMs: number;
+  trainingMode: TrainingMode;
   hitRate: number;
   meanOffsetMs: number | null;
   stdDevMs: number | null;
@@ -163,6 +226,7 @@ export interface CalibrationResult {
 export interface SessionTrendPoint {
   sessionId: number;
   startedAt: string;
+  trainingMode: TrainingMode;
   hitRate: number;
   meanOffsetMs: number | null;
   stdDevMs: number | null;
@@ -189,6 +253,13 @@ export interface WeakSpotRecommendation {
   summary: string;
 }
 
+export interface PracticeVsExamComparison {
+  practice: GroupTimingStats;
+  exam: GroupTimingStats;
+  practiceSessions: number;
+  examSessions: number;
+}
+
 export interface HistoryAnalytics {
   sessionsAnalyzed: number;
   totalBeats: number;
@@ -197,4 +268,40 @@ export interface HistoryAnalytics {
   barDrift: BarDriftStats | null;
   audibleStats: AudibilityComparison | null;
   weakSpot: WeakSpotRecommendation | null;
+  practiceVsExam: PracticeVsExamComparison | null;
+}
+
+export type TrophyRarity = "common" | "rare" | "epic" | "legendary";
+
+export interface Trophy {
+  id: string;
+  title: string;
+  memeTag: string;
+  description: string;
+  rarity: TrophyRarity;
+  unlocked: boolean;
+  progress: number;
+  progressText: string;
+}
+
+export interface DayActivity {
+  dateYmd: string;
+  examCount: number;
+  isToday: boolean;
+}
+
+export interface ExamStreakInfo {
+  currentStreakDays: number;
+  bestStreakDays: number;
+  practicedToday: boolean;
+  examSessionsCount: number;
+  examTotalHits: number;
+  last14Days: DayActivity[];
+}
+
+export interface GamificationSummary {
+  streak: ExamStreakInfo;
+  trophies: Trophy[];
+  unlockedCount: number;
+  totalCount: number;
 }

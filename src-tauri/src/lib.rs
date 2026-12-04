@@ -1,14 +1,16 @@
 mod audio;
 mod db;
+mod logger;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use audio::{AudioDevicesInfo, CalibrationResult, LastSessionAudio};
 use db::{Database, SessionSummary};
+use logger::LogInfo;
 use rhythm_core::{
     build_report, extract_waveform_slice, generate_session_plan, BeatResult, ClickTimbre,
-    HistoryAnalytics, SessionConfig, SessionReport, WaveformSlice,
+    GamificationSummary, HistoryAnalytics, SessionConfig, SessionReport, WaveformSlice,
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -18,6 +20,7 @@ struct AppState {
     session_stop: Mutex<Option<Arc<AtomicBool>>>,
     snippet_stop: Mutex<Option<Arc<AtomicBool>>>,
     input_level_bits: Arc<AtomicU32>,
+    live_bpm: Arc<AtomicU16>,
     last_audio: Arc<Mutex<Option<LastSessionAudio>>>,
 }
 
@@ -49,7 +52,18 @@ impl AppState {
 
 #[tauri::command]
 fn list_audio_devices() -> Result<AudioDevicesInfo, String> {
-    audio::list_audio_devices()
+    let res = audio::list_audio_devices();
+    match &res {
+        Ok(info) => logger::log_info(&format!(
+            "list_audio_devices: {} inputs, {} outputs (default_in={:?}, default_out={:?})",
+            info.inputs.len(),
+            info.outputs.len(),
+            info.default_input,
+            info.default_output
+        )),
+        Err(e) => logger::log_error(&format!("list_audio_devices failed: {e}")),
+    }
+    res
 }
 
 #[tauri::command]
@@ -143,27 +157,67 @@ fn start_session(
     state.stop_session_inner();
     state.stop_snippet_inner();
 
-    let plan = generate_session_plan(&config, None);
+    logger::log_info(&format!(
+        "start_session: mode={:?}, min_bpm={}, max_bpm={}, start_bpm={:?}, subs={:?}, tol={}ms, in={:?} ch={}, out={:?}, latency={}ms",
+        config.training_mode,
+        config.min_bpm,
+        config.max_bpm,
+        config.start_bpm,
+        config.subdivisions,
+        config.tolerance_ms,
+        input_device,
+        channel_index,
+        output_device,
+        latency_offset_ms
+    ));
+
     let stop_flag = Arc::new(AtomicBool::new(false));
 
-    audio::spawn_training_session(
-        plan,
-        input_device,
-        output_device,
-        channel_index,
-        latency_offset_ms,
-        Arc::clone(&state.input_level_bits),
-        Arc::clone(&stop_flag),
-        Arc::clone(&state.db),
-        Arc::clone(&state.last_audio),
-        app,
-    )?;
+    let start_res = if config.training_mode.is_continuous_live() {
+        audio::spawn_live_session(
+            config,
+            input_device,
+            output_device,
+            channel_index,
+            latency_offset_ms,
+            Arc::clone(&state.input_level_bits),
+            Arc::clone(&stop_flag),
+            Arc::clone(&state.live_bpm),
+            Arc::clone(&state.db),
+            Arc::clone(&state.last_audio),
+            app,
+        )
+    } else {
+        let plan = generate_session_plan(&config, None);
+        audio::spawn_training_session(
+            plan,
+            input_device,
+            output_device,
+            channel_index,
+            latency_offset_ms,
+            Arc::clone(&state.input_level_bits),
+            Arc::clone(&stop_flag),
+            Arc::clone(&state.db),
+            Arc::clone(&state.last_audio),
+            app,
+        )
+    };
+
+    if let Err(ref e) = start_res {
+        logger::log_error(&format!("start_session failed: {e}"));
+    }
+    start_res?;
 
     if let Ok(mut guard) = state.session_stop.lock() {
         *guard = Some(stop_flag);
     }
 
     Ok(())
+}
+
+#[tauri::command]
+fn set_live_bpm(state: State<'_, AppState>, bpm: u16) {
+    state.live_bpm.store(bpm.clamp(30, 300), Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -191,7 +245,64 @@ fn delete_session(state: State<'_, AppState>, session_id: i64) -> Result<(), Str
 
 #[tauri::command]
 fn get_history_analytics(state: State<'_, AppState>) -> Result<HistoryAnalytics, String> {
-    state.db.get_history_analytics(20)
+    state.db.get_history_analytics(40)
+}
+
+#[tauri::command]
+fn get_gamification(state: State<'_, AppState>) -> Result<GamificationSummary, String> {
+    state.db.get_gamification_summary()
+}
+
+#[tauri::command]
+fn send_practice_notification(title: String, body: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let esc = |s: &str| s.replace('\'', "''").replace('\r', " ").replace('\n', " ");
+        let t = esc(&title);
+        let b = esc(&body);
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             Add-Type -AssemblyName System.Drawing; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; \
+             $n.BalloonTipIcon = 'Info'; \
+             $n.BalloonTipTitle = '{t}'; \
+             $n.BalloonTipText = '{b}'; \
+             $n.Visible = $true; \
+             $n.ShowBalloonTip(6000); \
+             Start-Sleep -Milliseconds 6500; \
+             $n.Dispose()"
+        );
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Не удалось показать уведомление: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(&body),
+            esc(&title)
+        );
+        std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn()
+            .map_err(|e| format!("Не удалось показать уведомление: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (title, body);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -207,6 +318,7 @@ fn recalculate_report(
         report.min_bpm,
         report.max_bpm,
         new_tolerance_ms.max(1.0),
+        report.training_mode,
         beats,
     )
 }
@@ -288,6 +400,16 @@ fn preview_click_timbre(
     Ok(())
 }
 
+#[tauri::command]
+fn get_log_info() -> LogInfo {
+    logger::get_log_info(50)
+}
+
+#[tauri::command]
+fn open_logs_folder() -> Result<(), String> {
+    logger::open_logs_folder()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -296,8 +418,12 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("Cannot resolve app_data_dir: {e}"))?;
+            logger::init(&data_dir);
             let db_path = data_dir.join("bonk.db");
-            let db = Database::open(&db_path)?;
+            let db = Database::open(&db_path).map_err(|e| {
+                logger::log_error(&format!("Database open failed: {e}"));
+                e
+            })?;
 
             app.manage(AppState {
                 db: Arc::new(db),
@@ -305,6 +431,7 @@ pub fn run() {
                 session_stop: Mutex::new(None),
                 snippet_stop: Mutex::new(None),
                 input_level_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+                live_bpm: Arc::new(AtomicU16::new(90)),
                 last_audio: Arc::new(Mutex::new(None)),
             });
             Ok(())
@@ -318,11 +445,16 @@ pub fn run() {
             set_calibration,
             run_calibration,
             start_session,
+            set_live_bpm,
             stop_session,
             list_sessions,
             get_session_report,
             delete_session,
             get_history_analytics,
+            get_gamification,
+            send_practice_notification,
+            get_log_info,
+            open_logs_folder,
             recalculate_report,
             has_session_audio,
             get_beat_waveform,

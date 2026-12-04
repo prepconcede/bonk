@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -6,8 +7,10 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
 use rhythm_core::{
-    analyze_session, estimate_calibration_latency, ClickEvent, ClickSynthesizer, ClickTimbre,
-    SessionPlan, SessionReport, Subdivision,
+    analyze_session, estimate_calibration_latency, score_live_beat, AdaptiveDecision,
+    AdaptiveTempoController, BlockPlan, ClickEvent, ClickSynthesizer, ClickTimbre, LiveMetronome,
+    RampController, SessionConfig, SessionPlan, SessionReport, Subdivision, TrainingMode,
+    TransientDetectorConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -58,10 +61,30 @@ pub struct SessionTickPayload {
     pub is_count_in: bool,
     pub is_audible: bool,
     pub bpm: u16,
+    pub pending_bpm: Option<u16>,
     pub subdivision: Subdivision,
     pub next_subdivision: Option<Subdivision>,
     pub elapsed_ms: f64,
     pub total_ms: f64,
+    pub training_mode: TrainingMode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveFeedbackPayload {
+    pub block_index: usize,
+    pub bar_index: u8,
+    pub beat_in_bar: u8,
+    pub delta_ms: Option<f64>,
+    pub is_hit: bool,
+    pub is_missed: bool,
+    pub bpm: u16,
+    pub tolerance_ms: f64,
+    pub rolling_hit_rate: f64,
+    pub rolling_mean_offset_ms: Option<f64>,
+    pub rolling_count: usize,
+    pub adaptive_status: Option<String>,
+    pub pending_bpm: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -472,6 +495,7 @@ pub fn spawn_training_session(
             let blocks_for_cb = plan.blocks.clone();
             let total_ms = plan.active_duration_ms;
             let beats_per_bar = plan.config.beats_per_bar;
+            let training_mode = plan.config.training_mode;
             let app_cb = app.clone();
 
             let tick_thread = thread::spawn(move || {
@@ -500,10 +524,12 @@ pub fn spawn_training_session(
                             is_count_in: ev.is_count_in,
                             is_audible: ev.is_audible,
                             bpm: ev.bpm,
+                            pending_bpm: None,
                             subdivision: ev.subdivision,
                             next_subdivision,
                             elapsed_ms: ev.active_elapsed_ms,
                             total_ms,
+                            training_mode,
                         };
                         let _ = app_cb.emit("session:tick", payload);
                     }
@@ -554,11 +580,84 @@ pub fn spawn_training_session(
         let est_samples = ((plan.total_duration_ms / 1000.0 + 2.0) * (in_sr as f64)) as usize;
         let mut samples = Vec::<f32>::with_capacity(est_samples);
 
+        // Prepare real-time beat evaluation queue for Exam / Pyramid modes
+        let mut pending_eval: VecDeque<ClickEvent> = if plan.config.show_live_feedback {
+            plan.clicks
+                .iter()
+                .filter(|c| c.is_scored_downbeat)
+                .cloned()
+                .collect()
+        } else {
+            VecDeque::new()
+        };
+        let mut rolling_window: VecDeque<(bool, Option<f64>)> = VecDeque::with_capacity(16);
+        let det_cfg = TransientDetectorConfig {
+            noise_floor_db: plan.config.noise_floor_db.clamp(-72.0, -18.0),
+            threshold_multiplier: plan.config.detector_sensitivity.clamp(1.1, 4.0),
+            ..TransientDetectorConfig::default()
+        };
+
         while !finished.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
             while let Ok(chunk) = rec_rx.try_recv() {
                 samples.extend_from_slice(&chunk);
             }
-            thread::sleep(Duration::from_millis(25));
+
+            if !pending_eval.is_empty() {
+                let audio_ms = (samples.len() as f64) * 1000.0 / (in_sr.max(1) as f64);
+                while let Some(front) = pending_eval.front() {
+                    let needed_ms = front.time_ms + latency_offset_ms + 135.0;
+                    if audio_ms < needed_ms {
+                        break;
+                    }
+                    let click = pending_eval.pop_front().unwrap();
+                    let res = score_live_beat(
+                        &samples,
+                        in_sr,
+                        &click,
+                        latency_offset_ms,
+                        plan.config.tolerance_ms,
+                        det_cfg,
+                    );
+
+                    if rolling_window.len() >= 16 {
+                        rolling_window.pop_front();
+                    }
+                    rolling_window.push_back((res.is_hit, res.delta_ms));
+                    let rolling_count = rolling_window.len();
+                    let rolling_hit_rate = if rolling_count > 0 {
+                        (rolling_window.iter().filter(|(h, _)| *h).count() as f64) * 100.0
+                            / (rolling_count as f64)
+                    } else {
+                        0.0
+                    };
+                    let deltas: Vec<f64> =
+                        rolling_window.iter().filter_map(|(_, d)| *d).collect();
+                    let rolling_mean_offset_ms = if !deltas.is_empty() {
+                        Some(deltas.iter().sum::<f64>() / (deltas.len() as f64))
+                    } else {
+                        None
+                    };
+
+                    let fb = LiveFeedbackPayload {
+                        block_index: click.block_index,
+                        bar_index: click.bar_index,
+                        beat_in_bar: click.beat_in_bar,
+                        delta_ms: res.delta_ms,
+                        is_hit: res.is_hit,
+                        is_missed: res.is_missed,
+                        bpm: click.bpm,
+                        tolerance_ms: plan.config.tolerance_ms,
+                        rolling_hit_rate,
+                        rolling_mean_offset_ms,
+                        rolling_count,
+                        adaptive_status: None,
+                        pending_bpm: None,
+                    };
+                    let _ = app.emit("session:live-feedback", fb);
+                }
+            }
+
+            thread::sleep(Duration::from_millis(20));
         }
 
         // Wait a tiny tail so the very last beat's audio arrives in the input buffer
@@ -611,6 +710,418 @@ pub fn spawn_training_session(
     ready_rx
         .recv()
         .map_err(|_| "Поток сессии завершился неожиданно".to_string())?
+}
+
+/// Spawns a continuous live session (Practice or Adaptive mode) with real-time beat scoring
+/// and bar-boundary BPM updates.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_live_session(
+    config: SessionConfig,
+    input_name: Option<String>,
+    output_name: Option<String>,
+    channel_index: usize,
+    latency_offset_ms: f64,
+    level_bits: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+    live_bpm: Arc<AtomicU16>,
+    db: Arc<Database>,
+    last_audio: Arc<Mutex<Option<LastSessionAudio>>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+    thread::spawn(move || {
+        let started_at = chrono::Utc::now().to_rfc3339();
+        let training_mode = config.training_mode;
+        let beats_per_bar = config.beats_per_bar.max(1);
+        let active_click_beats = config
+            .active_click_beats
+            .clone()
+            .unwrap_or_else(|| (0..beats_per_bar).collect());
+        let subdivision = config
+            .subdivisions
+            .first()
+            .copied()
+            .unwrap_or(Subdivision::Quarter);
+        let lo_bpm = config.min_bpm.min(config.max_bpm).clamp(30, 300);
+        let hi_bpm = config.min_bpm.max(config.max_bpm).clamp(30, 300);
+        let start_bpm = match training_mode {
+            TrainingMode::Practice | TrainingMode::TempoRamp => {
+                config.start_bpm.unwrap_or(config.min_bpm).clamp(30, 300)
+            }
+            TrainingMode::Adaptive => config.start_bpm.unwrap_or(lo_bpm).clamp(lo_bpm, hi_bpm),
+            _ => lo_bpm,
+        };
+        let ramp_end_bpm = config.ramp_end_bpm.unwrap_or(config.max_bpm).clamp(30, 300);
+        live_bpm.store(start_bpm, Ordering::Relaxed);
+
+        let setup = (|| {
+            let in_dev = find_input_device(input_name.as_deref())?;
+            let out_dev = find_output_device(output_name.as_deref())?;
+
+            let out_sr = out_dev
+                .default_output_config()
+                .map_err(|e| e.to_string())?
+                .sample_rate()
+                .0;
+
+            let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
+            let level_clone = Arc::clone(&level_bits);
+
+            let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, move |mono| {
+                let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+                let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
+                level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
+                let _ = rec_tx.send(mono.to_vec());
+            })?;
+
+            // 2 bars count-in at start; on mid-session BPM change: 2 bars in Adaptive, 1 bar in Practice/Ramp
+            let transition_bars = if training_mode == TrainingMode::Adaptive { 2 } else { 1 };
+            let mut metro = LiveMetronome::new(
+                out_sr,
+                start_bpm,
+                beats_per_bar,
+                active_click_beats.clone(),
+                config.gap_click,
+                subdivision,
+                config.click_timbre,
+                2,
+            )
+            .with_transition_bars(transition_bars)
+            .with_beat_unit(config.beat_unit);
+
+            let (click_tx, click_rx) = mpsc::channel::<ClickEvent>();
+            let bpm_atomic_out = Arc::clone(&live_bpm);
+
+            let (out_stream, _) = build_output_stream(&out_dev, move || {
+                let desired = bpm_atomic_out.load(Ordering::Relaxed);
+                if desired >= 30 && desired <= 300 {
+                    metro.set_pending_bpm(desired);
+                }
+                let (s, ev) = metro.next_sample();
+                if let Some(c) = ev {
+                    let _ = click_tx.send(c);
+                }
+                s
+            })?;
+
+            in_stream.play().map_err(|e| e.to_string())?;
+            out_stream.play().map_err(|e| e.to_string())?;
+
+            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx))
+        })();
+
+        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx) = match setup {
+            Ok(v) => {
+                let _ = ready_tx.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+
+        let mut samples = Vec::<f32>::with_capacity((in_sr as usize) * 60);
+        let mut recorded_clicks: Vec<ClickEvent> = Vec::new();
+        let mut pending_eval: VecDeque<ClickEvent> = VecDeque::new();
+        let mut rolling_window: VecDeque<(bool, Option<f64>)> = VecDeque::with_capacity(16);
+
+        let det_cfg = TransientDetectorConfig {
+            noise_floor_db: config.noise_floor_db.clamp(-72.0, -18.0),
+            threshold_multiplier: config.detector_sensitivity.clamp(1.1, 4.0),
+            ..TransientDetectorConfig::default()
+        };
+
+        let mut adaptive = if training_mode == TrainingMode::Adaptive {
+            Some(AdaptiveTempoController::new(
+                lo_bpm,
+                hi_bpm,
+                start_bpm,
+                config.adaptive_step_bpm,
+                config.adaptive_eval_bars,
+                beats_per_bar,
+                config.adaptive_down_threshold,
+                config.adaptive_up_threshold,
+                config.adaptive_strategy,
+            ))
+        } else {
+            None
+        };
+
+        let mut ramp = if training_mode == TrainingMode::TempoRamp {
+            Some(RampController::new(
+                start_bpm,
+                ramp_end_bpm,
+                config.ramp_step_bpm,
+                config.ramp_every_bars,
+            ))
+        } else {
+            None
+        };
+
+        let mut last_adaptive_status: Option<String> = None;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            while let Ok(chunk) = rec_rx.try_recv() {
+                samples.extend_from_slice(&chunk);
+            }
+
+            while let Ok(ev) = click_rx.try_recv() {
+                // In TempoRamp mode, schedule the next BPM step at the end of every N-th active bar
+                if let Some(rc) = ramp.as_mut() {
+                    if !ev.is_count_in && ev.beat_in_bar + 1 >= beats_per_bar {
+                        if let Some(next_bpm) = rc.on_bar_completed() {
+                            live_bpm.store(next_bpm, Ordering::Relaxed);
+                            let arrow = if next_bpm > ev.bpm { "↑" } else { "↓" };
+                            if rc.is_at_target() {
+                                last_adaptive_status = Some(format!(
+                                    "{} Выходим на цель {} BPM",
+                                    arrow, next_bpm
+                                ));
+                            } else {
+                                last_adaptive_status = Some(format!(
+                                    "{} След. такт: {} BPM (цель {})",
+                                    arrow,
+                                    next_bpm,
+                                    rc.end_bpm()
+                                ));
+                            }
+                        } else if rc.is_at_target() {
+                            last_adaptive_status = Some(format!(
+                                "Цель {} BPM достигнута — держим темп",
+                                rc.end_bpm()
+                            ));
+                        }
+                    }
+                }
+
+                let desired = live_bpm.load(Ordering::Relaxed);
+                let pending_bpm = if desired != ev.bpm { Some(desired) } else { None };
+                let payload = SessionTickPayload {
+                    block_index: ev.block_index,
+                    total_blocks: 0,
+                    bar_index: ev.bar_index,
+                    active_bars: if ev.is_count_in { 2 } else { 0 },
+                    beat_in_bar: ev.beat_in_bar,
+                    beats_per_bar,
+                    is_count_in: ev.is_count_in,
+                    is_audible: ev.is_audible,
+                    bpm: ev.bpm,
+                    pending_bpm,
+                    subdivision: ev.subdivision,
+                    next_subdivision: None,
+                    elapsed_ms: ev.active_elapsed_ms,
+                    total_ms: 0.0,
+                    training_mode,
+                };
+                let _ = app.emit("session:tick", payload);
+
+                if ev.is_scored_downbeat {
+                    pending_eval.push_back(ev.clone());
+                }
+                recorded_clicks.push(ev);
+            }
+
+            // Evaluate beats once enough audio has arrived past their search window
+            let audio_ms = (samples.len() as f64) * 1000.0 / (in_sr.max(1) as f64);
+            while let Some(front) = pending_eval.front() {
+                let needed_ms = front.time_ms + latency_offset_ms + 135.0;
+                if audio_ms < needed_ms {
+                    break;
+                }
+                let click = pending_eval.pop_front().unwrap();
+                let res = score_live_beat(
+                    &samples,
+                    in_sr,
+                    &click,
+                    latency_offset_ms,
+                    config.tolerance_ms,
+                    det_cfg,
+                );
+
+                if rolling_window.len() >= 16 {
+                    rolling_window.pop_front();
+                }
+                rolling_window.push_back((res.is_hit, res.delta_ms));
+                let rolling_count = rolling_window.len();
+                let rolling_hit_rate = if rolling_count > 0 {
+                    (rolling_window.iter().filter(|(h, _)| *h).count() as f64) * 100.0
+                        / (rolling_count as f64)
+                } else {
+                    0.0
+                };
+                let deltas: Vec<f64> = rolling_window.iter().filter_map(|(_, d)| *d).collect();
+                let rolling_mean_offset_ms = if !deltas.is_empty() {
+                    Some(deltas.iter().sum::<f64>() / (deltas.len() as f64))
+                } else {
+                    None
+                };
+
+                if let Some(ctrl) = adaptive.as_mut() {
+                    if let Some(decision) = ctrl.push_beat(res.clone()) {
+                        match decision {
+                            AdaptiveDecision::SlowDown { from: _, to, hit_rate } => {
+                                live_bpm.store(to, Ordering::Relaxed);
+                                last_adaptive_status = Some(format!(
+                                    "↓ Снижаем до {} BPM (точность {:.0}%)",
+                                    to, hit_rate
+                                ));
+                            }
+                            AdaptiveDecision::SpeedUp { from: _, to, hit_rate } => {
+                                live_bpm.store(to, Ordering::Relaxed);
+                                last_adaptive_status = Some(format!(
+                                    "↑ Ускоряем до {} BPM (точность {:.0}%)",
+                                    to, hit_rate
+                                ));
+                            }
+                            AdaptiveDecision::ReboundUp {
+                                from: _,
+                                to,
+                                hit_rate,
+                                prev_hit_rate,
+                            } => {
+                                live_bpm.store(to, Ordering::Relaxed);
+                                last_adaptive_status = Some(format!(
+                                    "↺ Медленнее хуже ({:.0}% < {:.0}%) → вверх до {} BPM",
+                                    hit_rate, prev_hit_rate, to
+                                ));
+                            }
+                            AdaptiveDecision::Hold { bpm, hit_rate } => {
+                                let label = if config.adaptive_strategy
+                                    == rhythm_core::AdaptiveStrategy::SweetSpot
+                                    && hit_rate >= config.adaptive_down_threshold
+                                {
+                                    format!(
+                                        "Комфортный темп найден: {} BPM (точность {:.0}%)",
+                                        bpm, hit_rate
+                                    )
+                                } else {
+                                    format!("Держим {} BPM (точность {:.0}%)", bpm, hit_rate)
+                                };
+                                last_adaptive_status = Some(label);
+                            }
+                            AdaptiveDecision::Paused { bpm } => {
+                                last_adaptive_status = Some(format!(
+                                    "Пауза — темп {} BPM на месте",
+                                    bpm
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let desired = live_bpm.load(Ordering::Relaxed);
+                let pending_bpm = if desired != click.bpm { Some(desired) } else { None };
+                let fb = LiveFeedbackPayload {
+                    block_index: click.block_index,
+                    bar_index: click.bar_index,
+                    beat_in_bar: click.beat_in_bar,
+                    delta_ms: res.delta_ms,
+                    is_hit: res.is_hit,
+                    is_missed: res.is_missed,
+                    bpm: click.bpm,
+                    tolerance_ms: config.tolerance_ms,
+                    rolling_hit_rate,
+                    rolling_mean_offset_ms,
+                    rolling_count,
+                    adaptive_status: last_adaptive_status.clone(),
+                    pending_bpm,
+                };
+                let _ = app.emit("session:live-feedback", fb);
+            }
+
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Wait a tiny tail so the last beat's audio arrives
+        thread::sleep(Duration::from_millis(160));
+        drop(out_stream);
+        drop(in_stream);
+        level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+
+        while let Ok(chunk) = rec_rx.try_recv() {
+            samples.extend_from_slice(&chunk);
+        }
+        while let Ok(ev) = click_rx.try_recv() {
+            recorded_clicks.push(ev);
+        }
+
+        // Build SessionPlan from actually played clicks so full offline analysis,
+        // DB storage, waveform inspector, and 2-sec DI+click playback work seamlessly.
+        let mut blocks: Vec<BlockPlan> = Vec::new();
+        for c in &recorded_clicks {
+            if c.is_count_in {
+                continue;
+            }
+            if let Some(last) = blocks.last_mut() {
+                if last.block_index == c.block_index {
+                    last.end_ms = c.time_ms + 60_000.0 / (c.bpm.max(1) as f64);
+                    last.active_bars = last.active_bars.max(c.bar_index);
+                    continue;
+                }
+            }
+            blocks.push(BlockPlan {
+                block_index: c.block_index,
+                bpm: c.bpm,
+                subdivision: c.subdivision,
+                count_in_bars: if blocks.is_empty() { 2 } else { 1 },
+                active_bars: 1,
+                start_ms: c.time_ms,
+                end_ms: c.time_ms + 60_000.0 / (c.bpm.max(1) as f64),
+            });
+        }
+
+        let beat_unit_scale = 4.0 / (if config.beat_unit == 8 { 8.0 } else { 4.0 });
+        let total_duration_ms = recorded_clicks
+            .last()
+            .map(|c| c.time_ms + (60_000.0 / (c.bpm.max(1) as f64)) * beat_unit_scale)
+            .unwrap_or(0.0);
+        let active_duration_ms = recorded_clicks
+            .iter()
+            .filter(|c| !c.is_count_in)
+            .map(|c| (60_000.0 / (c.bpm.max(1) as f64)) * beat_unit_scale)
+            .sum::<f64>();
+
+        let plan = SessionPlan {
+            config,
+            blocks,
+            clicks: recorded_clicks,
+            total_duration_ms,
+            active_duration_ms,
+        };
+
+        let mut report: SessionReport = analyze_session(
+            &plan,
+            &samples,
+            in_sr,
+            latency_offset_ms,
+            None,
+            started_at,
+        );
+
+        if report.total_beats > 0 {
+            if let Ok(id) = db.save_session(&plan, &report) {
+                report.id = Some(id);
+            }
+        }
+
+        if let Ok(mut slot) = last_audio.lock() {
+            *slot = Some(LastSessionAudio {
+                session_id: report.id,
+                samples,
+                sample_rate: in_sr,
+                plan,
+                latency_offset_ms,
+            });
+        }
+
+        let _ = app.emit("session:complete", report);
+    });
+
+    ready_rx
+        .recv()
+        .map_err(|_| "Поток live-сессии завершился неожиданно".to_string())?
 }
 
 /// Plays a ~2 second mixed snippet (recorded DI aligned by latency + synthesized metronome click)
