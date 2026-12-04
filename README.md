@@ -65,7 +65,7 @@
 
 ## Скачивание и запуск
 
-Готовые сборки доступны во вкладке **[Releases](../../releases)**:
+Готовые сборки доступны во вкладке **[Releases](../../releases)** (а начиная с `v0.6.1`, Bonk сам проверяет новые релизы на GitHub и на Windows обновляет portable `.exe` в один клик прямо из приложения):
 - **Windows:** `Bonk-win64.exe` — автономный portable-бинарник, установка не требуется.
 - **macOS:** `Bonk_<version>_aarch64.dmg` (Apple Silicon M1–M4) или `Bonk_<version>_x64.dmg` (Intel).
   - *Первый запуск на macOS (без платной Apple Developer подписи):* перетащите `Bonk.app` в `/Applications` и выполните один раз в терминале:

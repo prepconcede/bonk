@@ -242,6 +242,23 @@ export interface LoopbackCalibrationResult {
   snrDb: number;
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  assetName: string | null;
+  notes: string;
+  canAutoInstall: boolean;
+}
+
+export interface UpdateProgressPayload {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
 export interface SessionTrendPoint {
   sessionId: number;
   startedAt: string;

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AudioDevicesInfo, ClickTimbre, SessionConfig } from "../types";
+import { AudioDevicesInfo, ClickTimbre, SessionConfig, UpdateInfo } from "../types";
 import { ReminderSettings } from "./TrophiesView";
 
 const TIMBRE_OPTIONS: { value: ClickTimbre; label: string; tip: string }[] = [
@@ -34,6 +34,11 @@ interface SettingsViewProps {
   onPreviewTimbre: (timbre: ClickTimbre) => void;
   onChangeReminder: (next: ReminderSettings) => void;
   onTestReminder: () => Promise<void>;
+  updateInfo: UpdateInfo | null;
+  checkingUpdate: boolean;
+  updateCheckError: string | null;
+  onCheckUpdates: () => void;
+  onOpenUpdateModal: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -55,6 +60,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onPreviewTimbre,
   onChangeReminder,
   onTestReminder,
+  updateInfo,
+  checkingUpdate,
+  updateCheckError,
+  onCheckUpdates,
+  onOpenUpdateModal,
 }) => {
   const [testSent, setTestSent] = useState(false);
   const [logInfo, setLogInfo] = useState<LogInfo | null>(null);
@@ -325,6 +335,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* App Updates Card */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <div className="card-title" style={{ marginBottom: 2 }}>
+              Версия и обновления
+            </div>
+            <div style={{ fontSize: 12, color: "var(--muted)" }}>
+              {updateInfo ? (
+                updateInfo.hasUpdate ? (
+                  <>
+                    Текущая <span className="mono">v{updateInfo.currentVersion}</span> ·{" "}
+                    <span style={{ color: "var(--accent)", fontWeight: 600 }}>
+                      доступна v{updateInfo.latestVersion}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    Установлена последняя версия{" "}
+                    <span className="mono">v{updateInfo.currentVersion}</span>
+                  </>
+                )
+              ) : (
+                "Проверка обновлений через GitHub Releases"
+              )}
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "5px 11px", fontSize: 12 }}
+              disabled={checkingUpdate}
+              onClick={onCheckUpdates}
+            >
+              {checkingUpdate ? "Проверяю..." : "Проверить обновления"}
+            </button>
+            {updateInfo?.hasUpdate && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ padding: "5px 12px", fontSize: 12 }}
+                onClick={onOpenUpdateModal}
+              >
+                Обновить до v{updateInfo.latestVersion}
+              </button>
+            )}
+          </div>
+        </div>
+        {updateCheckError && <div className="error-banner">{updateCheckError}</div>}
       </div>
 
       {/* Diagnostics & Log File Card */}

@@ -14,6 +14,7 @@ import {
   SessionSummary,
   SessionTickPayload,
   Trophy,
+  UpdateInfo,
   WeakSpotRecommendation,
 } from "./types";
 import { SetupView } from "./components/SetupView";
@@ -25,6 +26,7 @@ import { SettingsView } from "./components/SettingsView";
 import { StreakSplash } from "./components/StreakSplash";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { CalibrationModal } from "./components/CalibrationModal";
+import { UpdateModal } from "./components/UpdateModal";
 
 type Screen = "setup" | "live" | "results" | "history" | "trophies" | "settings";
 
@@ -142,6 +144,10 @@ export const App: React.FC = () => {
   const [isCalibrated, setIsCalibrated] = useState<boolean>(false);
   const [inputLevel, setInputLevel] = useState<number>(0);
   const [showCalibration, setShowCalibration] = useState<boolean>(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const [liveTick, setLiveTick] = useState<SessionTickPayload | null>(null);
@@ -289,10 +295,27 @@ export const App: React.FC = () => {
     }
   }, [historyOnlyDownbeats]);
 
+  const checkUpdates = useCallback(async (silent = false) => {
+    setCheckingUpdate(true);
+    if (!silent) setUpdateCheckError(null);
+    try {
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      setUpdateInfo(info);
+    } catch (e) {
+      if (!silent) setUpdateCheckError(String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadDevices();
     loadHistory();
-  }, [loadDevices, loadHistory]);
+    const timer = window.setTimeout(() => {
+      checkUpdates(true);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [loadDevices, loadHistory, checkUpdates]);
 
   // Load saved latency whenever input/output pair changes
   useEffect(() => {
@@ -432,7 +455,9 @@ export const App: React.FC = () => {
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
 
       if (e.code === "Escape") {
-        if (showStreakSplash) {
+        if (showUpdateModal) {
+          setShowUpdateModal(false);
+        } else if (showStreakSplash) {
           setShowStreakSplash(false);
         } else if (showCalibration) {
           setShowCalibration(false);
@@ -447,7 +472,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (showCalibration || showStreakSplash || showOnboarding) return;
+      if (showCalibration || showStreakSplash || showOnboarding || showUpdateModal) return;
 
       if (e.code === "Space" && (screen === "setup" || screen === "live")) {
         e.preventDefault();
@@ -468,7 +493,7 @@ export const App: React.FC = () => {
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [screen, showCalibration, showStreakSplash, showOnboarding, handleStartSession, handleStopSession]);
+  }, [screen, showCalibration, showStreakSplash, showOnboarding, showUpdateModal, handleStartSession, handleStopSession]);
 
   const handleOpenHistorySession = async (id: number) => {
     try {
@@ -561,21 +586,41 @@ export const App: React.FC = () => {
               </button>
             </nav>
 
-            {gamification && (
-              <button
-                type="button"
-                className={`streak-header-pill ${
-                  gamification.streak.currentStreakDays > 0 ? "active" : ""
-                }`}
-                title="Ежедневный стрик экзаменов"
-                onClick={() => {
-                  loadHistory();
-                  setScreen("trophies");
-                }}
-              >
-                🔥 <span className="mono">{gamification.streak.currentStreakDays}</span>
-              </button>
-            )}
+            <div className="row" style={{ gap: 8 }}>
+              {updateInfo?.hasUpdate && (
+                <button
+                  type="button"
+                  className="pill active"
+                  style={{
+                    padding: "4px 10px",
+                    fontSize: 12,
+                    fontFamily: "var(--mono)",
+                    fontWeight: 700,
+                    whiteSpace: "nowrap",
+                  }}
+                  title={`Доступно обновление Bonk v${updateInfo.latestVersion}`}
+                  onClick={() => setShowUpdateModal(true)}
+                >
+                  ↑ v{updateInfo.latestVersion}
+                </button>
+              )}
+
+              {gamification && (
+                <button
+                  type="button"
+                  className={`streak-header-pill ${
+                    gamification.streak.currentStreakDays > 0 ? "active" : ""
+                  }`}
+                  title="Ежедневный стрик экзаменов"
+                  onClick={() => {
+                    loadHistory();
+                    setScreen("trophies");
+                  }}
+                >
+                  🔥 <span className="mono">{gamification.streak.currentStreakDays}</span>
+                </button>
+              )}
+            </div>
           </>
         )}
       </header>
@@ -674,6 +719,11 @@ export const App: React.FC = () => {
           onOpenCalibration={() => setShowCalibration(true)}
           onPreviewTimbre={handlePreviewTimbre}
           onChangeReminder={setReminder}
+          updateInfo={updateInfo}
+          checkingUpdate={checkingUpdate}
+          updateCheckError={updateCheckError}
+          onCheckUpdates={() => checkUpdates(false)}
+          onOpenUpdateModal={() => setShowUpdateModal(true)}
           onTestReminder={async () => {
             await invoke("send_practice_notification", {
               title: "Bonk — проверка напоминания 🔥",
@@ -734,6 +784,10 @@ export const App: React.FC = () => {
           }}
           onClose={() => setShowCalibration(false)}
         />
+      )}
+
+      {showUpdateModal && updateInfo && (
+        <UpdateModal update={updateInfo} onClose={() => setShowUpdateModal(false)} />
       )}
     </div>
   );

@@ -1,6 +1,7 @@
 mod audio;
 mod db;
 mod logger;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use audio::{AudioDevicesInfo, CalibrationResult, LastSessionAudio, LoopbackCalibrationResult};
 use db::{Database, SessionSummary};
 use logger::LogInfo;
+use updater::UpdateInfo;
 use rhythm_core::{
     build_report, extract_waveform_slice, generate_session_plan, BeatResult, ClickTimbre,
     GamificationSummary, HistoryAnalytics, SessionConfig, SessionReport, WaveformSlice,
@@ -457,6 +459,25 @@ fn open_logs_folder() -> Result<(), String> {
     logger::open_logs_folder()
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_for_updates_blocking)
+        .await
+        .map_err(|e| format!("Ошибка проверки обновлений: {e}"))?
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || updater::install_update_blocking(&download_url, &app))
+        .await
+        .map_err(|e| format!("Ошибка установки обновления: {e}"))?
+}
+
+#[tauri::command]
+fn open_release_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -466,6 +487,7 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|e| format!("Cannot resolve app_data_dir: {e}"))?;
             logger::init(&data_dir);
+            updater::cleanup_old_binary();
             let db_path = data_dir.join("bonk.db");
             let db = Database::open(&db_path).map_err(|e| {
                 logger::log_error(&format!("Database open failed: {e}"));
@@ -503,6 +525,9 @@ pub fn run() {
             send_practice_notification,
             get_log_info,
             open_logs_folder,
+            check_for_updates,
+            install_update,
+            open_release_url,
             recalculate_report,
             has_session_audio,
             get_beat_waveform,
