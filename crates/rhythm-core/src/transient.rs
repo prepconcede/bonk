@@ -132,16 +132,18 @@ pub fn detect_onsets(
             continue;
         }
 
-        // Refine exact attack sample in filtered time-domain signal inside this frame window
+        // Refine exact attack sample in filtered time-domain signal.
+        // Look back by one hop so attacks starting near the left edge of the Hann window aren't clipped.
         let frame_start = i * hop;
+        let refine_start = frame_start.saturating_sub(hop);
         let frame_end = (frame_start + n).min(filtered.len());
-        let local_peak = filtered[frame_start..frame_end]
+        let local_peak = filtered[refine_start..frame_end]
             .iter()
             .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
         if local_peak < noise_floor_amp {
             continue;
         }
-        let refined_sample = refine_attack_sample(&filtered, frame_start, frame_end);
+        let refined_sample = refine_attack_sample(&filtered, refine_start, frame_end, sample_rate);
 
         let dt_samples = (refined_sample as isize) - last_onset_sample;
         if dt_samples < min_ioi_samples {
@@ -172,8 +174,9 @@ pub fn detect_onsets(
     onsets
 }
 
-/// Finds the rising edge (first sample crossing 25% of local peak amplitude) in [start, end).
-fn refine_attack_sample(filtered: &[f32], start: usize, end: usize) -> usize {
+/// Finds the rising edge (first sample crossing 25% of local peak amplitude) in [start, end),
+/// bridging short oscillatory zero-crossings inside the attack burst.
+fn refine_attack_sample(filtered: &[f32], start: usize, end: usize, sample_rate: u32) -> usize {
     let mut peak_idx = start;
     let mut peak_val = 0.0_f32;
     for (offset, &s) in filtered[start..end].iter().enumerate() {
@@ -188,14 +191,23 @@ fn refine_attack_sample(filtered: &[f32], start: usize, end: usize) -> usize {
     }
 
     let edge_thresh = peak_val * 0.25;
-    // Walk backwards from peak up to 128 samples (~2.6 ms at 48 kHz) to find attack onset edge
-    let search_lo = peak_idx.saturating_sub(128).max(start);
+    // Walk backwards up to ~3.5 ms to reach the true attack onset even if peak landed on a later half-cycle
+    let max_back = ((0.0035 * sample_rate as f32).round() as usize).max(128);
+    // Allow brief zero-crossings (~0.8 ms) between half-cycles without aborting early
+    let quiet_gap = ((0.0008 * sample_rate as f32).round() as usize).max(24);
+    let search_lo = peak_idx.saturating_sub(max_back).max(start);
+
     let mut onset = peak_idx;
+    let mut below_run = 0usize;
     for idx in (search_lo..=peak_idx).rev() {
         if filtered[idx].abs() >= edge_thresh {
             onset = idx;
-        } else if peak_idx - idx > 4 {
-            break;
+            below_run = 0;
+        } else {
+            below_run += 1;
+            if below_run >= quiet_gap {
+                break;
+            }
         }
     }
     onset

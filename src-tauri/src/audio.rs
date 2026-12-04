@@ -16,6 +16,40 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::db::Database;
+use crate::logger;
+
+fn signed_duration_ms(from: cpal::StreamInstant, to: cpal::StreamInstant) -> Option<f64> {
+    if let Some(d) = to.duration_since(&from) {
+        Some(d.as_secs_f64() * 1000.0)
+    } else if let Some(d) = from.duration_since(&to) {
+        Some(-(d.as_secs_f64() * 1000.0))
+    } else {
+        None
+    }
+}
+
+/// Computes `playback_0 - capture_0` in milliseconds: how much earlier `samples[0]`
+/// was captured relative to when `synth[0]` is scheduled to play on the DAC.
+/// Eliminates the random ±1 audio buffer (~10–11 ms) offset between starting `in_stream` and `out_stream`.
+fn compute_stream_start_offset_ms(
+    in_ts: Option<cpal::InputStreamTimestamp>,
+    out_ts: Option<cpal::OutputStreamTimestamp>,
+) -> f64 {
+    let (Some(i), Some(o)) = (in_ts, out_ts) else {
+        return 0.0;
+    };
+    if let Some(ms) = signed_duration_ms(i.capture, o.playback) {
+        if ms.abs() <= 500.0 {
+            return ms;
+        }
+    }
+    if let Some(ms) = signed_duration_ms(i.callback, o.callback) {
+        if ms.abs() <= 500.0 {
+            return ms;
+        }
+    }
+    0.0
+}
 
 pub struct LastSessionAudio {
     pub session_id: Option<i64>,
@@ -176,6 +210,7 @@ fn find_output_device(name: Option<&str>) -> Result<Device, String> {
 fn build_input_stream<F>(
     device: &Device,
     channel_index: usize,
+    first_ts: Option<Arc<Mutex<Option<cpal::InputStreamTimestamp>>>>,
     mut on_mono: F,
 ) -> Result<(Stream, u32), String>
 where
@@ -195,9 +230,18 @@ where
     let stream = match sample_format {
         SampleFormat::F32 => {
             let mut mono = Vec::with_capacity(2048);
+            let mut ts_recorded = false;
             device.build_input_stream(
                 &config,
-                move |data: &[f32], _| {
+                move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                    if !ts_recorded && !data.is_empty() {
+                        ts_recorded = true;
+                        if let Some(ref slot) = first_ts {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(info.timestamp());
+                            }
+                        }
+                    }
                     mono.clear();
                     for frame in data.chunks(channels) {
                         mono.push(frame[ch]);
@@ -210,9 +254,18 @@ where
         }
         SampleFormat::I16 => {
             let mut mono = Vec::with_capacity(2048);
+            let mut ts_recorded = false;
             device.build_input_stream(
                 &config,
-                move |data: &[i16], _| {
+                move |data: &[i16], info: &cpal::InputCallbackInfo| {
+                    if !ts_recorded && !data.is_empty() {
+                        ts_recorded = true;
+                        if let Some(ref slot) = first_ts {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(info.timestamp());
+                            }
+                        }
+                    }
                     mono.clear();
                     for frame in data.chunks(channels) {
                         mono.push(frame[ch].to_sample::<f32>());
@@ -225,9 +278,18 @@ where
         }
         SampleFormat::U16 => {
             let mut mono = Vec::with_capacity(2048);
+            let mut ts_recorded = false;
             device.build_input_stream(
                 &config,
-                move |data: &[u16], _| {
+                move |data: &[u16], info: &cpal::InputCallbackInfo| {
+                    if !ts_recorded && !data.is_empty() {
+                        ts_recorded = true;
+                        if let Some(ref slot) = first_ts {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(info.timestamp());
+                            }
+                        }
+                    }
                     mono.clear();
                     for frame in data.chunks(channels) {
                         mono.push(frame[ch].to_sample::<f32>());
@@ -245,7 +307,11 @@ where
     Ok((stream, sample_rate))
 }
 
-fn build_output_stream<F>(device: &Device, mut next_mono: F) -> Result<(Stream, u32), String>
+fn build_output_stream<F>(
+    device: &Device,
+    first_ts: Option<Arc<Mutex<Option<cpal::OutputStreamTimestamp>>>>,
+    mut next_mono: F,
+) -> Result<(Stream, u32), String>
 where
     F: FnMut() -> f32 + Send + 'static,
 {
@@ -260,45 +326,78 @@ where
     let err_fn = |err| eprintln!("Output stream error: {err}");
 
     let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s = next_mono();
-                    for out in frame.iter_mut() {
-                        *out = s;
+        SampleFormat::F32 => {
+            let mut ts_recorded = false;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    if !ts_recorded && !data.is_empty() {
+                        ts_recorded = true;
+                        if let Some(ref slot) = first_ts {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(info.timestamp());
+                            }
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s: i16 = next_mono().to_sample();
-                    for out in frame.iter_mut() {
-                        *out = s;
+                    for frame in data.chunks_mut(channels) {
+                        let s = next_mono();
+                        for out in frame.iter_mut() {
+                            *out = s;
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                for frame in data.chunks_mut(channels) {
-                    let s: u16 = next_mono().to_sample();
-                    for out in frame.iter_mut() {
-                        *out = s;
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut ts_recorded = false;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    if !ts_recorded && !data.is_empty() {
+                        ts_recorded = true;
+                        if let Some(ref slot) = first_ts {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(info.timestamp());
+                            }
+                        }
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
+                    for frame in data.chunks_mut(channels) {
+                        let s: i16 = next_mono().to_sample();
+                        for out in frame.iter_mut() {
+                            *out = s;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut ts_recorded = false;
+            device.build_output_stream(
+                &config,
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    if !ts_recorded && !data.is_empty() {
+                        ts_recorded = true;
+                        if let Some(ref slot) = first_ts {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(info.timestamp());
+                            }
+                        }
+                    }
+                    for frame in data.chunks_mut(channels) {
+                        let s: u16 = next_mono().to_sample();
+                        for out in frame.iter_mut() {
+                            *out = s;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         other => return Err(format!("Неподдерживаемый формат сэмплов выхода: {other:?}")),
     }
     .map_err(|e| format!("Не удалось открыть аудиовыход: {e}"))?;
@@ -319,7 +418,7 @@ pub fn spawn_input_monitor(
         let setup = (|| {
             let dev = find_input_device(input_name.as_deref())?;
             let level = Arc::clone(&level_bits);
-            let (stream, _sr) = build_input_stream(&dev, channel_index, move |mono| {
+            let (stream, _sr) = build_input_stream(&dev, channel_index, None, move |mono| {
                 let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                 let prev = f32::from_bits(level.load(Ordering::Relaxed));
                 let smoothed = peak.max(prev * 0.82);
@@ -386,8 +485,11 @@ pub fn run_calibration_blocking(
     let in_dev = find_input_device(input_name.as_deref())?;
     let out_dev = find_output_device(output_name.as_deref())?;
 
+    let in_ts = Arc::new(Mutex::new(None));
+    let out_ts = Arc::new(Mutex::new(None));
+
     let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
-    let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, move |mono| {
+    let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, Some(Arc::clone(&in_ts)), move |mono| {
         let _ = rec_tx.send(mono.to_vec());
     })?;
 
@@ -409,7 +511,7 @@ pub fn run_calibration_blocking(
         }
     });
 
-    let (out_stream, _) = build_output_stream(&out_dev, move || {
+    let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
         let (s, triggered) = synth.next_sample();
         if let Some(idx) = triggered {
             let _ = beat_tx.send(idx + 1);
@@ -430,20 +532,28 @@ pub fn run_calibration_blocking(
         }
         thread::sleep(Duration::from_millis(20));
     }
-    thread::sleep(Duration::from_millis(120));
-
     drop(out_stream);
+    thread::sleep(Duration::from_millis(160));
     drop(in_stream);
     while let Ok(chunk) = rec_rx.try_recv() {
         samples.extend_from_slice(&chunk);
     }
     let _ = beat_thread.join();
 
-    let (latency_ms, matched_taps) = estimate_calibration_latency(&samples, in_sr, &click_times_ms)
+    let (raw_latency_ms, matched_taps) = estimate_calibration_latency(&samples, in_sr, &click_times_ms)
         .ok_or_else(|| {
             "Не удалось распознать достаточно ударов. Проверь входной канал, уровень сигнала и постучи ровнее под клик."
                 .to_string()
         })?;
+
+    let stream_offset_ms = compute_stream_start_offset_ms(
+        in_ts.lock().ok().and_then(|g| *g),
+        out_ts.lock().ok().and_then(|g| *g),
+    );
+    let latency_ms = raw_latency_ms - stream_offset_ms;
+    logger::log_info(&format!(
+        "calibration: raw={raw_latency_ms:.2}ms, stream_offset={stream_offset_ms:.2}ms, residual={latency_ms:.2}ms, matched={matched_taps}"
+    ));
 
     Ok(CalibrationResult {
         latency_ms: (latency_ms * 10.0).round() / 10.0,
@@ -479,15 +589,23 @@ pub fn spawn_training_session(
                 .sample_rate()
                 .0;
 
+            let in_ts = Arc::new(Mutex::new(None));
+            let out_ts = Arc::new(Mutex::new(None));
+
             let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
             let level_clone = Arc::clone(&level_bits);
 
-            let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, move |mono| {
-                let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
-                let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
-                level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
-                let _ = rec_tx.send(mono.to_vec());
-            })?;
+            let (in_stream, in_sr) = build_input_stream(
+                &in_dev,
+                channel_index,
+                Some(Arc::clone(&in_ts)),
+                move |mono| {
+                    let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+                    let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
+                    level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
+                    let _ = rec_tx.send(mono.to_vec());
+                },
+            )?;
 
             let mut synth = ClickSynthesizer::from_clicks_with_options(
                 &plan.clicks,
@@ -548,7 +666,7 @@ pub fn spawn_training_session(
                 }
             });
 
-            let (out_stream, _) = build_output_stream(&out_dev, move || {
+            let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
                 let (s, triggered) = synth.next_sample();
                 elapsed_clone.store(synth.current_sample, Ordering::Relaxed);
 
@@ -574,11 +692,23 @@ pub fn spawn_training_session(
                 tick_thread,
                 finished,
                 elapsed_samples,
+                in_ts,
+                out_ts,
             ))
         })();
 
-        let (in_stream, out_stream, in_sr, out_sr, rec_rx, tick_thread, finished, elapsed_samples) =
-            match setup {
+        let (
+            in_stream,
+            out_stream,
+            in_sr,
+            out_sr,
+            rec_rx,
+            tick_thread,
+            finished,
+            elapsed_samples,
+            in_ts,
+            out_ts,
+        ) = match setup {
                 Ok(v) => {
                     let _ = ready_tx.send(Ok(()));
                     v
@@ -614,19 +744,35 @@ pub fn spawn_training_session(
             ..TransientDetectorConfig::default()
         };
 
+        let mut stream_offset_resolved: Option<f64> = None;
+
         while !finished.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
             while let Ok(chunk) = rec_rx.try_recv() {
                 samples.extend_from_slice(&chunk);
             }
+
+            if stream_offset_resolved.is_none() {
+                let i_ts = in_ts.lock().ok().and_then(|g| *g);
+                let o_ts = out_ts.lock().ok().and_then(|g| *g);
+                if i_ts.is_some() && o_ts.is_some() {
+                    let off = compute_stream_start_offset_ms(i_ts, o_ts);
+                    logger::log_info(&format!(
+                        "training_session: stream_offset={off:.2}ms, effective_latency={:.2}ms",
+                        latency_offset_ms + off
+                    ));
+                    stream_offset_resolved = Some(off);
+                }
+            }
+            let effective_latency_ms = latency_offset_ms + stream_offset_resolved.unwrap_or(0.0);
 
             if !pending_eval.is_empty() {
                 let audio_ms = (samples.len() as f64) * 1000.0 / (in_sr.max(1) as f64);
                 while let Some(front) = pending_eval.front() {
                     let beat_ms = (60_000.0 / (front.bpm.max(1) as f64)) * beat_unit_scale;
                     let needed_ms = if score_subs {
-                        front.time_ms + beat_ms + latency_offset_ms + 70.0
+                        front.time_ms + beat_ms + effective_latency_ms + 70.0
                     } else {
-                        front.time_ms + latency_offset_ms + 135.0
+                        front.time_ms + effective_latency_ms + 135.0
                     };
                     if audio_ms < needed_ms {
                         break;
@@ -638,7 +784,7 @@ pub fn spawn_training_session(
                             in_sr,
                             &click,
                             beat_unit,
-                            latency_offset_ms,
+                            effective_latency_ms,
                             plan.config.tolerance_ms,
                             det_cfg,
                         );
@@ -664,7 +810,7 @@ pub fn spawn_training_session(
                             &samples,
                             in_sr,
                             &click,
-                            latency_offset_ms,
+                            effective_latency_ms,
                             plan.config.tolerance_ms,
                             det_cfg,
                         );
@@ -713,10 +859,26 @@ pub fn spawn_training_session(
             thread::sleep(Duration::from_millis(20));
         }
 
-        // Wait a tiny tail so the very last beat's audio arrives in the input buffer
-        thread::sleep(Duration::from_millis(160));
+        let played_ms = if stop_flag.load(Ordering::Relaxed) {
+            let s = elapsed_samples.load(Ordering::Relaxed);
+            Some((s as f64) * 1000.0 / (out_sr as f64))
+        } else {
+            None
+        };
 
+        let effective_latency_ms = latency_offset_ms
+            + stream_offset_resolved.unwrap_or_else(|| {
+                compute_stream_start_offset_ms(
+                    in_ts.lock().ok().and_then(|g| *g),
+                    out_ts.lock().ok().and_then(|g| *g),
+                )
+            });
+
+        // Stop click output first, then wait for the audio tail of the last click to arrive on input
         drop(out_stream);
+        let tail_ms = (effective_latency_ms.max(0.0) + 180.0).clamp(160.0, 400.0) as u64;
+        thread::sleep(Duration::from_millis(tail_ms));
+
         drop(in_stream);
         level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
@@ -725,18 +887,11 @@ pub fn spawn_training_session(
         }
         let _ = tick_thread.join();
 
-        let played_ms = if stop_flag.load(Ordering::Relaxed) {
-            let s = elapsed_samples.load(Ordering::Relaxed);
-            Some((s as f64) * 1000.0 / (out_sr as f64))
-        } else {
-            None
-        };
-
         let mut report: SessionReport = analyze_session(
             &plan,
             &samples,
             in_sr,
-            latency_offset_ms,
+            effective_latency_ms,
             played_ms,
             started_at,
         );
@@ -753,7 +908,7 @@ pub fn spawn_training_session(
                 samples,
                 sample_rate: in_sr,
                 plan,
-                latency_offset_ms,
+                latency_offset_ms: effective_latency_ms,
             });
         }
 
@@ -818,15 +973,23 @@ pub fn spawn_live_session(
                 .sample_rate()
                 .0;
 
+            let in_ts = Arc::new(Mutex::new(None));
+            let out_ts = Arc::new(Mutex::new(None));
+
             let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
             let level_clone = Arc::clone(&level_bits);
 
-            let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, move |mono| {
-                let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
-                let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
-                level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
-                let _ = rec_tx.send(mono.to_vec());
-            })?;
+            let (in_stream, in_sr) = build_input_stream(
+                &in_dev,
+                channel_index,
+                Some(Arc::clone(&in_ts)),
+                move |mono| {
+                    let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+                    let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
+                    level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
+                    let _ = rec_tx.send(mono.to_vec());
+                },
+            )?;
 
             // 2 bars count-in at start; on mid-session BPM change: 2 bars in Adaptive, 1 bar in Practice/Ramp
             let transition_bars = if training_mode == TrainingMode::Adaptive { 2 } else { 1 };
@@ -847,7 +1010,7 @@ pub fn spawn_live_session(
             let (click_tx, click_rx) = mpsc::channel::<ClickEvent>();
             let bpm_atomic_out = Arc::clone(&live_bpm);
 
-            let (out_stream, _) = build_output_stream(&out_dev, move || {
+            let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
                 let desired = bpm_atomic_out.load(Ordering::Relaxed);
                 if desired >= 30 && desired <= 300 {
                     metro.set_pending_bpm(desired);
@@ -862,10 +1025,10 @@ pub fn spawn_live_session(
             in_stream.play().map_err(|e| e.to_string())?;
             out_stream.play().map_err(|e| e.to_string())?;
 
-            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx))
+            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx, in_ts, out_ts))
         })();
 
-        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx) = match setup {
+        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx, in_ts, out_ts) = match setup {
             Ok(v) => {
                 let _ = ready_tx.send(Ok(()));
                 v
@@ -920,11 +1083,26 @@ pub fn spawn_live_session(
         };
 
         let mut last_adaptive_status: Option<String> = None;
+        let mut stream_offset_resolved: Option<f64> = None;
 
         while !stop_flag.load(Ordering::Relaxed) {
             while let Ok(chunk) = rec_rx.try_recv() {
                 samples.extend_from_slice(&chunk);
             }
+
+            if stream_offset_resolved.is_none() {
+                let i_ts = in_ts.lock().ok().and_then(|g| *g);
+                let o_ts = out_ts.lock().ok().and_then(|g| *g);
+                if i_ts.is_some() && o_ts.is_some() {
+                    let off = compute_stream_start_offset_ms(i_ts, o_ts);
+                    logger::log_info(&format!(
+                        "live_session: stream_offset={off:.2}ms, effective_latency={:.2}ms",
+                        latency_offset_ms + off
+                    ));
+                    stream_offset_resolved = Some(off);
+                }
+            }
+            let effective_latency_ms = latency_offset_ms + stream_offset_resolved.unwrap_or(0.0);
 
             while let Ok(ev) = click_rx.try_recv() {
                 // In TempoRamp mode, schedule the next BPM step at the end of every N-th active bar
@@ -987,9 +1165,9 @@ pub fn spawn_live_session(
             while let Some(front) = pending_eval.front() {
                 let beat_ms = (60_000.0 / (front.bpm.max(1) as f64)) * beat_unit_scale_live;
                 let needed_ms = if score_subs {
-                    front.time_ms + beat_ms + latency_offset_ms + 70.0
+                    front.time_ms + beat_ms + effective_latency_ms + 70.0
                 } else {
-                    front.time_ms + latency_offset_ms + 135.0
+                    front.time_ms + effective_latency_ms + 135.0
                 };
                 if audio_ms < needed_ms {
                     break;
@@ -1001,7 +1179,7 @@ pub fn spawn_live_session(
                         in_sr,
                         &click,
                         beat_unit_live,
-                        latency_offset_ms,
+                        effective_latency_ms,
                         config.tolerance_ms,
                         det_cfg,
                     );
@@ -1027,7 +1205,7 @@ pub fn spawn_live_session(
                         &samples,
                         in_sr,
                         &click,
-                        latency_offset_ms,
+                        effective_latency_ms,
                         config.tolerance_ms,
                         det_cfg,
                     );
@@ -1129,17 +1307,28 @@ pub fn spawn_live_session(
             thread::sleep(Duration::from_millis(20));
         }
 
-        // Wait a tiny tail so the last beat's audio arrives
-        thread::sleep(Duration::from_millis(160));
+        let effective_latency_ms = latency_offset_ms
+            + stream_offset_resolved.unwrap_or_else(|| {
+                compute_stream_start_offset_ms(
+                    in_ts.lock().ok().and_then(|g| *g),
+                    out_ts.lock().ok().and_then(|g| *g),
+                )
+            });
+
+        // Stop click output first so no extra click fires while we wait for the input audio tail
         drop(out_stream);
+        while let Ok(ev) = click_rx.try_recv() {
+            recorded_clicks.push(ev);
+        }
+
+        let tail_ms = (effective_latency_ms.max(0.0) + 180.0).clamp(160.0, 400.0) as u64;
+        thread::sleep(Duration::from_millis(tail_ms));
+
         drop(in_stream);
         level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
         while let Ok(chunk) = rec_rx.try_recv() {
             samples.extend_from_slice(&chunk);
-        }
-        while let Ok(ev) = click_rx.try_recv() {
-            recorded_clicks.push(ev);
         }
 
         // Build SessionPlan from actually played clicks so full offline analysis,
@@ -1190,7 +1379,7 @@ pub fn spawn_live_session(
             &plan,
             &samples,
             in_sr,
-            latency_offset_ms,
+            effective_latency_ms,
             None,
             started_at,
         );
@@ -1207,7 +1396,7 @@ pub fn spawn_live_session(
                 samples,
                 sample_rate: in_sr,
                 plan,
-                latency_offset_ms,
+                latency_offset_ms: effective_latency_ms,
             });
         }
 
@@ -1369,7 +1558,7 @@ pub fn spawn_beat_snippet(
             let mut cursor = 0usize;
             let len = mixed.len();
 
-            let (stream, _) = build_output_stream(&dev, move || {
+            let (stream, _) = build_output_stream(&dev, None, move || {
                 if cursor < len {
                     let v = mixed[cursor];
                     cursor += 1;
@@ -1438,7 +1627,7 @@ pub fn spawn_timbre_preview(
             let finished = Arc::new(AtomicBool::new(false));
             let fin_clone = Arc::clone(&finished);
 
-            let (stream, _) = build_output_stream(&dev, move || {
+            let (stream, _) = build_output_stream(&dev, None, move || {
                 let (s, _) = synth.next_sample();
                 if synth.is_finished() {
                     fin_clone.store(true, Ordering::Relaxed);

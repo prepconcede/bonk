@@ -1129,4 +1129,67 @@ mod tests {
         assert_eq!(res[2].sub_index, 2);
         assert!(!res[2].is_hit && !res[2].is_missed);
     }
+
+    #[test]
+    fn metronome_loopback_has_submillisecond_jitter() {
+        let sr = 48_000;
+        let beat_ms = 1000.0; // 60 BPM
+        let count = 16usize;
+        let clicks: Vec<ClickEvent> = (0..count)
+            .map(|i| ClickEvent {
+                time_ms: 500.0 + (i as f64) * beat_ms,
+                active_elapsed_ms: (i as f64) * beat_ms,
+                block_index: 0,
+                bar_index: (i / 4 + 1) as u8,
+                beat_in_bar: (i % 4) as u8,
+                is_count_in: false,
+                is_accent: i % 4 == 0,
+                is_audible: true,
+                is_scored_downbeat: true,
+                bpm: 60,
+                subdivision: Subdivision::Quarter,
+            })
+            .collect();
+        let total_ms = 500.0 + (count as f64) * beat_ms + 300.0;
+
+        for timbre in [
+            ClickTimbre::Sine,
+            ClickTimbre::Woodblock,
+            ClickTimbre::Rimshot,
+            ClickTimbre::HiHat,
+        ] {
+            let mut synth = ClickSynthesizer::from_clicks_with_timbre(&clicks, total_ms, sr, timbre);
+            let mut buf = Vec::with_capacity(((total_ms / 1000.0) * sr as f64) as usize + 512);
+            while !synth.is_finished() {
+                let (s, _) = synth.next_sample();
+                buf.push(s);
+            }
+            let onsets = detect_onsets(&buf, sr, TransientDetectorConfig::default());
+            assert_eq!(
+                onsets.len(),
+                count,
+                "timbre {timbre:?}: expected {count} onsets, got {}",
+                onsets.len()
+            );
+            let deltas: Vec<f64> = onsets
+                .iter()
+                .zip(clicks.iter())
+                .map(|(o, c)| o.time_ms - c.time_ms)
+                .collect();
+            let mean = deltas.iter().sum::<f64>() / (deltas.len() as f64);
+            let std = (deltas.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (deltas.len() as f64)).sqrt();
+            let max_spread = deltas
+                .iter()
+                .map(|d| (d - mean).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                std < 0.35,
+                "timbre {timbre:?}: std dev too high ({std:.3} ms), deltas={deltas:?}"
+            );
+            assert!(
+                max_spread < 1.0,
+                "timbre {timbre:?}: max spread too high ({max_spread:.3} ms), deltas={deltas:?}"
+            );
+        }
+    }
 }
