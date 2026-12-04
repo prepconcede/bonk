@@ -90,6 +90,7 @@ impl Database {
                 block_index INTEGER NOT NULL,
                 bar_index INTEGER NOT NULL,
                 beat_in_bar INTEGER NOT NULL DEFAULT 0,
+                sub_index INTEGER NOT NULL DEFAULT 0,
                 bpm INTEGER NOT NULL,
                 subdivision TEXT NOT NULL,
                 target_ms REAL NOT NULL,
@@ -114,6 +115,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE sessions ADD COLUMN training_mode TEXT NOT NULL DEFAULT 'randomBlocks'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE beat_events ADD COLUMN sub_index INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(())
@@ -207,15 +212,16 @@ impl Database {
             tx.execute(
                 r#"
                 INSERT INTO beat_events (
-                    session_id, block_index, bar_index, beat_in_bar, bpm, subdivision,
+                    session_id, block_index, bar_index, beat_in_bar, sub_index, bpm, subdivision,
                     target_ms, detected_ms, delta_ms, is_hit, is_missed, is_audible
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                 "#,
                 params![
                     session_id,
                     ev.block_index as i64,
                     ev.bar_index,
                     ev.beat_in_bar,
+                    ev.sub_index,
                     ev.bpm,
                     ev.subdivision.label(),
                     ev.target_ms,
@@ -300,7 +306,7 @@ impl Database {
         let mut b_stmt = conn
             .prepare(
                 r#"
-                SELECT block_index, bar_index, beat_in_bar, bpm, subdivision, target_ms,
+                SELECT block_index, bar_index, beat_in_bar, sub_index, bpm, subdivision, target_ms,
                        detected_ms, delta_ms, is_hit, is_missed, is_audible
                 FROM beat_events
                 WHERE session_id = ?1
@@ -311,20 +317,21 @@ impl Database {
 
         let rows = b_stmt
             .query_map(params![session_id], |row| {
-                let sub_str: String = row.get(4)?;
+                let sub_str: String = row.get(5)?;
                 let sub = Subdivision::from_label(&sub_str).unwrap_or(Subdivision::Quarter);
                 Ok(BeatResult {
                     block_index: row.get::<_, i64>(0)? as usize,
                     bar_index: row.get(1)?,
                     beat_in_bar: row.get(2)?,
-                    bpm: row.get(3)?,
+                    sub_index: row.get(3)?,
+                    bpm: row.get(4)?,
                     subdivision: sub,
-                    target_ms: row.get(5)?,
-                    detected_ms: row.get(6)?,
-                    delta_ms: row.get(7)?,
-                    is_hit: row.get::<_, i64>(8)? != 0,
-                    is_missed: row.get::<_, i64>(9)? != 0,
-                    is_audible: row.get::<_, i64>(10)? != 0,
+                    target_ms: row.get(6)?,
+                    detected_ms: row.get(7)?,
+                    delta_ms: row.get(8)?,
+                    is_hit: row.get::<_, i64>(9)? != 0,
+                    is_missed: row.get::<_, i64>(10)? != 0,
+                    is_audible: row.get::<_, i64>(11)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -353,7 +360,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_history_analytics(&self, limit_sessions: usize) -> Result<HistoryAnalytics, String> {
+    pub fn get_history_analytics(
+        &self,
+        limit_sessions: usize,
+        only_downbeats: bool,
+    ) -> Result<HistoryAnalytics, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let lim = limit_sessions.clamp(1, 100) as i64;
 
@@ -397,7 +408,7 @@ impl Database {
         let mut b_stmt = conn
             .prepare(
                 r#"
-                SELECT s.training_mode, b.block_index, b.bar_index, b.beat_in_bar, b.bpm, b.subdivision,
+                SELECT s.training_mode, b.block_index, b.bar_index, b.beat_in_bar, b.sub_index, b.bpm, b.subdivision,
                        b.target_ms, b.detected_ms, b.delta_ms, b.is_hit, b.is_missed, b.is_audible
                 FROM beat_events b
                 JOIN sessions s ON s.id = b.session_id
@@ -412,7 +423,7 @@ impl Database {
         let b_rows = b_stmt
             .query_map(params![lim], |row| {
                 let mode_str: String = row.get(0)?;
-                let sub_str: String = row.get(5)?;
+                let sub_str: String = row.get(6)?;
                 let sub = Subdivision::from_label(&sub_str).unwrap_or(Subdivision::Quarter);
                 Ok((
                     TrainingMode::from_db_str(&mode_str),
@@ -420,14 +431,15 @@ impl Database {
                         block_index: row.get::<_, i64>(1)? as usize,
                         bar_index: row.get(2)?,
                         beat_in_bar: row.get(3)?,
-                        bpm: row.get(4)?,
+                        sub_index: row.get(4)?,
+                        bpm: row.get(5)?,
                         subdivision: sub,
-                        target_ms: row.get(6)?,
-                        detected_ms: row.get(7)?,
-                        delta_ms: row.get(8)?,
-                        is_hit: row.get::<_, i64>(9)? != 0,
-                        is_missed: row.get::<_, i64>(10)? != 0,
-                        is_audible: row.get::<_, i64>(11)? != 0,
+                        target_ms: row.get(7)?,
+                        detected_ms: row.get(8)?,
+                        delta_ms: row.get(9)?,
+                        is_hit: row.get::<_, i64>(10)? != 0,
+                        is_missed: row.get::<_, i64>(11)? != 0,
+                        is_audible: row.get::<_, i64>(12)? != 0,
                     },
                 ))
             })
@@ -438,7 +450,14 @@ impl Database {
             beats_with_mode.push(r.map_err(|e| e.to_string())?);
         }
 
-        Ok(compute_history_analytics_with_modes(trend, &beats_with_mode))
+        let has_subdivision_data = beats_with_mode.iter().any(|(_, b)| b.sub_index > 0);
+        if only_downbeats {
+            beats_with_mode.retain(|(_, b)| b.sub_index == 0);
+        }
+
+        let mut analytics = compute_history_analytics_with_modes(trend, &beats_with_mode);
+        analytics.has_subdivision_data = has_subdivision_data;
+        Ok(analytics)
     }
 
     pub fn get_gamification_summary(&self) -> Result<GamificationSummary, String> {

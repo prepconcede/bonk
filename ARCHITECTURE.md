@@ -33,8 +33,8 @@
 
 ### `models.rs`
 Базовые сериализуемые структуры (`camelCase` для прямого соответствия TypeScript в `src/types.ts`):
-- `Subdivision`: `Quarter ("1/4")`, `Eighth ("1/8")`, `Sixteenth ("1/16")`, `ThirtySecond ("1/32")`.
-- `SessionConfig`: `min_bpm`, `max_bpm`, `duration_sec`, `subdivisions`, `tolerance_ms` (default `10.0`), `beats_per_bar` (default `4`), `active_click_beats`, `min_active_bars` (`4`), `max_active_bars` (`8`), `noise_floor_db` (default `-48.0`), `detector_sensitivity` (default `1.8`).
+- `Subdivision`: `Quarter ("1/4")`, `Eighth ("1/8")`, `EighthTriplet ("1/8T")`, `Sixteenth ("1/16")`, `SixteenthTriplet ("1/16T")`, `ThirtySecond ("1/32")`, `ThirtySecondTriplet ("1/32T")`.
+- `SessionConfig`: `min_bpm`, `max_bpm`, `duration_sec`, `subdivisions`, `tolerance_ms` (default `10.0`), `beats_per_bar` (default `4`), `beat_unit` (`4` или `8`), `active_click_beats`, `min_active_bars` (`4`), `max_active_bars` (`8`), `noise_floor_db` (default `-48.0`), `detector_sensitivity` (default `1.8`), `gap_click`, `training_mode`, `click_timbre`, `click_subdivisions` (default `false`), `score_subdivisions` (default `false`).
 - `SessionPlan`: список `BlockPlan`, плоский список `ClickEvent` (с `time_ms` и `active_elapsed_ms`), `total_duration_ms` и `active_duration_ms`.
 - `SessionReport`: сводные KPI, `by_subdivision`, `by_bpm_bucket`, и детальный `beats: Vec<BeatResult>`.
 - `WaveformSlice`: нормализованная огибающая волны (`peaks`) вокруг выбранной доли для мини-осциллографа.
@@ -47,13 +47,9 @@
 - Если во время рабочего такта `active_ms >= duration_sec * 1000`, текущий рабочий такт доигрывается до конца и сессия завершается.
 
 ### `metronome.rs`
-`ClickSynthesizer`:
-- Переводит `ClickEvent.time_ms` в точный индекс сэмпла выходного потока `sample_index`.
-- Синтезирует короткий экспоненциально затухающий синус (10–14 мс) прямо в аудио-коллбэке:
-  - Count-in beat 1: `1950 Гц`
-  - Count-in beat 2–4: `1300 Гц`
-  - Play beat 1 (accent): `1550 Гц`
-  - Play beat 2–4: `950 Гц`
+`ClickSynthesizer` и `LiveMetronome`:
+- Переводят `ClickEvent.time_ms` (или live-аккумулятор сэмплов) в точный индекс сэмпла выходного потока.
+- `VoiceEngine` использует 4-голосый zero-alloc пул, 4 процедурных тембра (`Sine`, `Woodblock`, `Rimshot`, `HiHat`) и 3 уровня громкости (`ClickLevel::Accent` — 1-я доля, `Beat` — остальные доли, `Subdivision` — короткий тихий щелчок при включённой опции `click_subdivisions`, включая такты `count-in`).
 
 ### `transient.rs` (DSP-детектор без ИИ)
 `detect_onsets(samples, sample_rate, cfg)`:
@@ -73,7 +69,8 @@
   - Защищенный радиус поиска: `search_radius_ms = (0.45 * sub_ms).min(100.0).max(tolerance + 5.0)`.
   - **Фильтр силы в окне:** отбрасываются кандидаты слабее `25%` от самого сильного onset в этом окне, из оставшихся берётся ближайший к `expected_audio_ms`.
   - `delta_ms = onset_ms - expected_audio_ms` (`< 0` рано/спешишь, `> 0` поздно/оттягиваешь).
-  - `is_hit = |delta_ms| <= tolerance_ms`.
+  - `analyze_session` поддерживает режим `score_subdivisions`: при его включении строит сетку всех нот внутри доли (`sub_index = 0..N-1`) с непересекающимся окном `0.45 * sub_ms`, 1-к-1 матчингом транзиентов и смягчённым `decay_mask_scale = 0.16` / `min_ioi_ms = 20 мс`.
+- `score_live_subdivisions` (`live.rs`) оценивает долю и её промежуточные сабдивижены на лету для боковых мини-попапов в `LiveSessionView`.
 - `build_report(...)` пересчитывает все KPI, `by_subdivision` и `by_bpm_bucket` (1–4 автоматические корзины по ширине диапазона BPM) — используется также для живого пересчета ползунком допуска на экране итогов.
 - `extract_waveform_slice(...)` формирует нормализованную огибающую (`peaks`) вокруг выбранного удара (с учётом `latency_offset_ms`) для мини-осциллографа.
 
@@ -99,7 +96,8 @@
 | `recalculate_report(report, newToleranceMs)` | Пересчитывает % попаданий и разбивки под новое окно допуска без изменения БД. |
 | `has_session_audio(sessionId)` | Проверяет, доступен ли в RAM аудио-буфер указанной сессии (для разбора промахов). |
 | `get_beat_waveform(targetMs, detectedMs, toleranceMs)` | Возвращает `WaveformSlice` (`±130 мс`) вокруг выбранной доли для мини-осциллографа. |
-| `play_beat_snippet(targetMs, outputDevice)` | Воспроизводит ~2 сек выровненного DI + синтезированного клика вокруг выбранной доли. |
+| `get_history_analytics(onlyDownbeats)` | Возвращает сводную аналитику по последним 40 сессиям (с опциональной фильтрацией только основных долей `sub_index = 0`). |
+| `play_beat_snippet(targetMs, mode, speed, outputDevice)` | Воспроизводит либо изолированный удар (`mode = "hit"`, `±130 мс`, `speed = 1.0 | 0.5` с одним кликом в `0 мс`), либо контекст (`mode = "context"`, `±1 сек` с акцентированной искомой долей). |
 | `stop_beat_snippet()` | Останавливает текущее воспроизведение фрагмента. |
 
 ### Events (Backend -> Frontend)
@@ -116,7 +114,7 @@
 - `device_calibrations(input_device, output_device, latency_ms, updated_at)` — PK `(input_device, output_device)`.
 - `sessions(id, started_at, duration_sec, min_bpm, max_bpm, tolerance_ms, hit_rate, mean_offset_ms, std_dev_ms, total_beats, missed_beats)`.
 - `session_blocks(id, session_id, block_index, bpm, subdivision, count_in_bars, active_bars)`.
-- `beat_events(id, session_id, block_index, bar_index, beat_in_bar, bpm, subdivision, target_ms, detected_ms, delta_ms, is_hit, is_missed)`.
+- `beat_events(id, session_id, block_index, bar_index, beat_in_bar, sub_index, bpm, subdivision, target_ms, detected_ms, delta_ms, is_hit, is_missed, is_audible)`.
 
 **Для будущей аналитики:** таблица `beat_events` хранит каждый оцененный такт со связкой `(bpm, subdivision, bar_index, delta_ms)`. Это позволяет без миграций строить запросы вроде:
 - тренд `mean_offset_ms` и `std_dev_ms` по датам;

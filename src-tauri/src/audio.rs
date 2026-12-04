@@ -7,10 +7,10 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
 use rhythm_core::{
-    analyze_session, estimate_calibration_latency, score_live_beat, AdaptiveDecision,
-    AdaptiveTempoController, BlockPlan, ClickEvent, ClickSynthesizer, ClickTimbre, LiveMetronome,
-    RampController, SessionConfig, SessionPlan, SessionReport, Subdivision, TrainingMode,
-    TransientDetectorConfig,
+    analyze_session, estimate_calibration_latency, score_live_beat, score_live_subdivisions,
+    AdaptiveDecision, AdaptiveTempoController, BlockPlan, ClickEvent, ClickSynthesizer,
+    ClickTimbre, LiveMetronome, RampController, SessionConfig, SessionPlan, SessionReport,
+    Subdivision, TrainingMode, TransientDetectorConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -71,6 +71,15 @@ pub struct SessionTickPayload {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LiveSubHit {
+    pub sub_index: u8,
+    pub delta_ms: Option<f64>,
+    pub is_hit: bool,
+    pub is_missed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LiveFeedbackPayload {
     pub block_index: usize,
     pub bar_index: u8,
@@ -85,6 +94,7 @@ pub struct LiveFeedbackPayload {
     pub rolling_count: usize,
     pub adaptive_status: Option<String>,
     pub pending_bpm: Option<u16>,
+    pub sub_hits: Option<Vec<LiveSubHit>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -479,11 +489,13 @@ pub fn spawn_training_session(
                 let _ = rec_tx.send(mono.to_vec());
             })?;
 
-            let mut synth = ClickSynthesizer::from_clicks_with_timbre(
+            let mut synth = ClickSynthesizer::from_clicks_with_options(
                 &plan.clicks,
                 plan.total_duration_ms,
                 out_sr,
                 plan.config.click_timbre,
+                plan.config.beat_unit,
+                plan.config.click_subdivisions,
             );
             let finished = Arc::new(AtomicBool::new(false));
             let fin_clone = Arc::clone(&finished);
@@ -591,9 +603,14 @@ pub fn spawn_training_session(
             VecDeque::new()
         };
         let mut rolling_window: VecDeque<(bool, Option<f64>)> = VecDeque::with_capacity(16);
+        let score_subs = plan.config.score_subdivisions;
+        let beat_unit = plan.config.beat_unit;
+        let beat_unit_scale = 4.0 / (if beat_unit == 8 { 8.0 } else { 4.0 });
         let det_cfg = TransientDetectorConfig {
             noise_floor_db: plan.config.noise_floor_db.clamp(-72.0, -18.0),
             threshold_multiplier: plan.config.detector_sensitivity.clamp(1.1, 4.0),
+            min_ioi_ms: if score_subs { 20.0 } else { 25.0 },
+            decay_mask_scale: if score_subs { 0.16 } else { 0.32 },
             ..TransientDetectorConfig::default()
         };
 
@@ -605,19 +622,54 @@ pub fn spawn_training_session(
             if !pending_eval.is_empty() {
                 let audio_ms = (samples.len() as f64) * 1000.0 / (in_sr.max(1) as f64);
                 while let Some(front) = pending_eval.front() {
-                    let needed_ms = front.time_ms + latency_offset_ms + 135.0;
+                    let beat_ms = (60_000.0 / (front.bpm.max(1) as f64)) * beat_unit_scale;
+                    let needed_ms = if score_subs {
+                        front.time_ms + beat_ms + latency_offset_ms + 70.0
+                    } else {
+                        front.time_ms + latency_offset_ms + 135.0
+                    };
                     if audio_ms < needed_ms {
                         break;
                     }
                     let click = pending_eval.pop_front().unwrap();
-                    let res = score_live_beat(
-                        &samples,
-                        in_sr,
-                        &click,
-                        latency_offset_ms,
-                        plan.config.tolerance_ms,
-                        det_cfg,
-                    );
+                    let (res, sub_hits) = if score_subs {
+                        let all = score_live_subdivisions(
+                            &samples,
+                            in_sr,
+                            &click,
+                            beat_unit,
+                            latency_offset_ms,
+                            plan.config.tolerance_ms,
+                            det_cfg,
+                        );
+                        let main = all[0].clone();
+                        let subs = if all.len() > 1 {
+                            Some(
+                                all[1..]
+                                    .iter()
+                                    .map(|b| LiveSubHit {
+                                        sub_index: b.sub_index,
+                                        delta_ms: b.delta_ms,
+                                        is_hit: b.is_hit,
+                                        is_missed: b.is_missed,
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                        (main, subs)
+                    } else {
+                        let main = score_live_beat(
+                            &samples,
+                            in_sr,
+                            &click,
+                            latency_offset_ms,
+                            plan.config.tolerance_ms,
+                            det_cfg,
+                        );
+                        (main, None)
+                    };
 
                     if rolling_window.len() >= 16 {
                         rolling_window.pop_front();
@@ -652,6 +704,7 @@ pub fn spawn_training_session(
                         rolling_count,
                         adaptive_status: None,
                         pending_bpm: None,
+                        sub_hits,
                     };
                     let _ = app.emit("session:live-feedback", fb);
                 }
@@ -788,7 +841,8 @@ pub fn spawn_live_session(
                 2,
             )
             .with_transition_bars(transition_bars)
-            .with_beat_unit(config.beat_unit);
+            .with_beat_unit(config.beat_unit)
+            .with_click_subdivisions(config.click_subdivisions);
 
             let (click_tx, click_rx) = mpsc::channel::<ClickEvent>();
             let bpm_atomic_out = Arc::clone(&live_bpm);
@@ -827,9 +881,14 @@ pub fn spawn_live_session(
         let mut pending_eval: VecDeque<ClickEvent> = VecDeque::new();
         let mut rolling_window: VecDeque<(bool, Option<f64>)> = VecDeque::with_capacity(16);
 
+        let score_subs = config.score_subdivisions;
+        let beat_unit_live = config.beat_unit;
+        let beat_unit_scale_live = 4.0 / (if beat_unit_live == 8 { 8.0 } else { 4.0 });
         let det_cfg = TransientDetectorConfig {
             noise_floor_db: config.noise_floor_db.clamp(-72.0, -18.0),
             threshold_multiplier: config.detector_sensitivity.clamp(1.1, 4.0),
+            min_ioi_ms: if score_subs { 20.0 } else { 25.0 },
+            decay_mask_scale: if score_subs { 0.16 } else { 0.32 },
             ..TransientDetectorConfig::default()
         };
 
@@ -926,19 +985,54 @@ pub fn spawn_live_session(
             // Evaluate beats once enough audio has arrived past their search window
             let audio_ms = (samples.len() as f64) * 1000.0 / (in_sr.max(1) as f64);
             while let Some(front) = pending_eval.front() {
-                let needed_ms = front.time_ms + latency_offset_ms + 135.0;
+                let beat_ms = (60_000.0 / (front.bpm.max(1) as f64)) * beat_unit_scale_live;
+                let needed_ms = if score_subs {
+                    front.time_ms + beat_ms + latency_offset_ms + 70.0
+                } else {
+                    front.time_ms + latency_offset_ms + 135.0
+                };
                 if audio_ms < needed_ms {
                     break;
                 }
                 let click = pending_eval.pop_front().unwrap();
-                let res = score_live_beat(
-                    &samples,
-                    in_sr,
-                    &click,
-                    latency_offset_ms,
-                    config.tolerance_ms,
-                    det_cfg,
-                );
+                let (res, sub_hits) = if score_subs {
+                    let all = score_live_subdivisions(
+                        &samples,
+                        in_sr,
+                        &click,
+                        beat_unit_live,
+                        latency_offset_ms,
+                        config.tolerance_ms,
+                        det_cfg,
+                    );
+                    let main = all[0].clone();
+                    let subs = if all.len() > 1 {
+                        Some(
+                            all[1..]
+                                .iter()
+                                .map(|b| LiveSubHit {
+                                    sub_index: b.sub_index,
+                                    delta_ms: b.delta_ms,
+                                    is_hit: b.is_hit,
+                                    is_missed: b.is_missed,
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    (main, subs)
+                } else {
+                    let main = score_live_beat(
+                        &samples,
+                        in_sr,
+                        &click,
+                        latency_offset_ms,
+                        config.tolerance_ms,
+                        det_cfg,
+                    );
+                    (main, None)
+                };
 
                 if rolling_window.len() >= 16 {
                     rolling_window.pop_front();
@@ -1027,6 +1121,7 @@ pub fn spawn_live_session(
                     rolling_count,
                     adaptive_status: last_adaptive_status.clone(),
                     pending_bpm,
+                    sub_hits,
                 };
                 let _ = app.emit("session:live-feedback", fb);
             }
@@ -1124,17 +1219,28 @@ pub fn spawn_live_session(
         .map_err(|_| "Поток live-сессии завершился неожиданно".to_string())?
 }
 
-/// Plays a ~2 second mixed snippet (recorded DI aligned by latency + synthesized metronome click)
-/// centered around `target_ms` so the user can hear their timing miss in context.
+/// Plays a mixed snippet (recorded DI aligned by latency + synthesized metronome click)
+/// centered around `target_ms`.
+/// - Isolated hit mode (`half_window_ms <= 250.0`): plays exactly the mini-waveform window (`±130 ms`)
+///   with a single reference click at `target_ms` (works for missed beats too) and optional `speed` (`1.0` / `0.5`).
+/// - Context mode (`half_window_ms > 250.0`): plays `±1000 ms` with the target click distinctly accented
+///   and surrounding clicks softer so the inspected beat stands out clearly.
 pub fn spawn_beat_snippet(
     last_audio: &LastSessionAudio,
     target_ms: f64,
+    half_window_ms: f64,
+    speed: f64,
     output_name: Option<String>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let window_start_ms = (target_ms - 1000.0).max(0.0);
-    let window_end_ms = target_ms + 1000.0;
-    let duration_ms = (window_end_ms - window_start_ms).max(200.0);
+    let safe_half = half_window_ms.clamp(60.0, 1500.0);
+    let safe_speed = speed.clamp(0.25, 1.0);
+    let is_isolated = safe_half <= 250.0;
+
+    let window_start_ms = (target_ms - safe_half).max(0.0);
+    let window_end_ms = target_ms + safe_half;
+    let src_duration_ms = (window_end_ms - window_start_ms).max(120.0);
+    let play_duration_ms = src_duration_ms / safe_speed;
 
     let out_dev = find_output_device(output_name.as_deref())?;
     let out_sr = out_dev
@@ -1143,15 +1249,15 @@ pub fn spawn_beat_snippet(
         .sample_rate()
         .0;
 
-    let total_out_samples = ((duration_ms / 1000.0) * (out_sr as f64)).round() as usize;
+    let total_out_samples = ((play_duration_ms / 1000.0) * (out_sr as f64)).round() as usize;
     let in_sr = last_audio.sample_rate.max(1) as f64;
     let in_samples = &last_audio.samples;
 
-    // Extract & linearly resample latency-aligned DI slice
+    // Extract & linearly resample latency-aligned DI slice at `safe_speed`
     let mut di = vec![0.0_f32; total_out_samples];
     let mut peak = 0.0_f32;
     for (i, slot) in di.iter_mut().enumerate() {
-        let t_ms = window_start_ms + (i as f64) * 1000.0 / (out_sr as f64);
+        let t_ms = window_start_ms + (i as f64) * 1000.0 * safe_speed / (out_sr as f64);
         let audio_ms = t_ms + last_audio.latency_offset_ms;
         if audio_ms >= 0.0 {
             let pos = (audio_ms / 1000.0) * in_sr;
@@ -1168,38 +1274,72 @@ pub fn spawn_beat_snippet(
         }
     }
 
-    // Gentle normalization so quiet DI is clearly audible alongside the click
-    let di_gain = if peak > 1e-4 {
+    // Gentle normalization so quiet DI is clearly audible, without boosting pure room silence on missed beats
+    let di_gain = if peak > 0.005 {
         (0.65 / peak).min(6.0)
     } else {
         1.0
     };
 
-    // Build clicks in snippet coordinates (force audible so user hears the reference grid)
-    let snippet_clicks: Vec<ClickEvent> = last_audio
-        .plan
-        .clicks
-        .iter()
-        .filter(|c| c.time_ms >= window_start_ms && c.time_ms <= window_end_ms)
-        .map(|c| {
-            let mut copy = c.clone();
-            copy.time_ms -= window_start_ms;
-            copy.is_audible = true;
-            copy
-        })
-        .collect();
+    let target_offset_ms = ((target_ms - window_start_ms) / safe_speed).max(0.0);
+    let target_click = ClickEvent {
+        time_ms: target_offset_ms,
+        active_elapsed_ms: 0.0,
+        block_index: 0,
+        bar_index: 1,
+        beat_in_bar: 0,
+        is_count_in: !is_isolated, // Distinct higher pitch in 2-sec context mode
+        is_accent: true,
+        is_audible: true,
+        is_scored_downbeat: false,
+        bpm: 120,
+        subdivision: Subdivision::Quarter,
+    };
 
-    let mut synth = ClickSynthesizer::from_clicks_with_timbre(
-        &snippet_clicks,
-        duration_ms,
+    let mut target_synth = ClickSynthesizer::from_clicks_with_timbre(
+        &[target_click],
+        play_duration_ms,
         out_sr,
         last_audio.plan.config.click_timbre,
     );
-    let fade_len = ((0.015 * out_sr as f32) as usize).max(1);
+
+    let bg_clicks: Vec<ClickEvent> = if is_isolated {
+        Vec::new()
+    } else {
+        last_audio
+            .plan
+            .clicks
+            .iter()
+            .filter(|c| {
+                c.time_ms >= window_start_ms
+                    && c.time_ms <= window_end_ms
+                    && (c.time_ms - target_ms).abs() > 2.0
+            })
+            .map(|c| {
+                let mut copy = c.clone();
+                copy.time_ms = (c.time_ms - window_start_ms) / safe_speed;
+                copy.is_audible = true;
+                copy.is_accent = false;
+                copy.is_count_in = false;
+                copy
+            })
+            .collect()
+    };
+
+    let mut bg_synth = ClickSynthesizer::from_clicks_with_timbre(
+        &bg_clicks,
+        play_duration_ms,
+        out_sr,
+        last_audio.plan.config.click_timbre,
+    );
+
+    let fade_sec = if is_isolated { 0.010 } else { 0.015 };
+    let fade_len = ((fade_sec * out_sr as f32) as usize).max(1);
     let mut mixed = Vec::with_capacity(total_out_samples);
 
     for (i, &s_di) in di.iter().enumerate() {
-        let (s_click, _) = synth.next_sample();
+        let (s_target, _) = target_synth.next_sample();
+        let (s_bg, _) = bg_synth.next_sample();
         let fade_in = if i < fade_len {
             i as f32 / fade_len as f32
         } else {
@@ -1211,7 +1351,12 @@ pub fn spawn_beat_snippet(
             1.0
         };
         let env = fade_in.min(fade_out);
-        let m = (s_di * di_gain * 0.72 + s_click * 0.65) * env;
+        let click_mix = if is_isolated {
+            s_target * 0.68
+        } else {
+            s_target * 0.78 + s_bg * 0.36
+        };
+        let m = (s_di * di_gain * 0.72 + click_mix) * env;
         mixed.push(m.clamp(-0.98, 0.98));
     }
 

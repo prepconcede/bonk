@@ -83,6 +83,8 @@ export interface SessionConfig {
   rampStepBpm: number;
   rampEveryBars: number;
   adaptiveStrategy: AdaptiveStrategy;
+  clickSubdivisions: boolean;
+  scoreSubdivisions: boolean;
 }
 
 export interface SessionPreset {
@@ -118,6 +120,13 @@ export interface SessionTickPayload {
   trainingMode: TrainingMode;
 }
 
+export interface LiveSubHit {
+  subIndex: number;
+  deltaMs: number | null;
+  isHit: boolean;
+  isMissed: boolean;
+}
+
 export interface LiveFeedbackPayload {
   blockIndex: number;
   barIndex: number;
@@ -132,12 +141,14 @@ export interface LiveFeedbackPayload {
   rollingCount: number;
   adaptiveStatus: string | null;
   pendingBpm: number | null;
+  subHits?: LiveSubHit[] | null;
 }
 
 export interface BeatResult {
   blockIndex: number;
   barIndex: number;
   beatInBar: number;
+  subIndex?: number;
   bpm: number;
   subdivision: Subdivision;
   targetMs: number;
@@ -269,6 +280,7 @@ export interface HistoryAnalytics {
   audibleStats: AudibilityComparison | null;
   weakSpot: WeakSpotRecommendation | null;
   practiceVsExam: PracticeVsExamComparison | null;
+  hasSubdivisionData?: boolean;
 }
 
 export type TrophyRarity = "common" | "rare" | "epic" | "legendary";

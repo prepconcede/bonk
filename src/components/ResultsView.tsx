@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SessionReport, trainingModeLabel, Trophy, WaveformSlice } from "../types";
+import { BeatResult, SessionReport, trainingModeLabel, Trophy, WaveformSlice } from "../types";
 import { TimingChart } from "./TimingChart";
 import { BonkMascot, BonkMood } from "./BonkMascot";
 import { TrophyIcon } from "./TrophyIcon";
@@ -25,6 +25,35 @@ function offsetVerdict(ms: number | null): string {
   if (ms < -3) return "торопишься";
   if (ms > 3) return "оттягиваешь";
   return "ровно в центр";
+}
+
+function summarizeBeatGroup(group: BeatResult[]): {
+  total: number;
+  hits: number;
+  hitRate: number;
+  meanOffsetMs: number | null;
+  stdDevMs: number | null;
+} {
+  const total = group.length;
+  const hits = group.filter((b) => b.isHit).length;
+  const deltas = group
+    .map((b) => b.deltaMs)
+    .filter((d): d is number => d !== null);
+  const meanOffsetMs =
+    deltas.length > 0 ? deltas.reduce((a, b) => a + b, 0) / deltas.length : null;
+  const stdDevMs =
+    meanOffsetMs !== null && deltas.length > 0
+      ? Math.sqrt(
+          deltas.reduce((acc, d) => acc + (d - meanOffsetMs) ** 2, 0) / deltas.length
+        )
+      : null;
+  return {
+    total,
+    hits,
+    hitRate: total > 0 ? (hits * 100) / total : 0,
+    meanOffsetMs,
+    stdDevMs,
+  };
 }
 
 const MiniWaveform: React.FC<{ slice: WaveformSlice; isHit: boolean }> = ({ slice, isHit }) => {
@@ -127,15 +156,26 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onRepeatSession,
   onOpenTrophies,
 }) => {
+  const [fullReport, setFullReport] = useState<SessionReport>(initialReport);
   const [report, setReport] = useState<SessionReport>(initialReport);
+  const [onlyDownbeats, setOnlyDownbeats] = useState<boolean>(false);
   const [hasAudio, setHasAudio] = useState<boolean>(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [waveform, setWaveform] = useState<WaveformSlice | null>(null);
-  const [isPlayingSnippet, setIsPlayingSnippet] = useState<boolean>(false);
+  const [playingMode, setPlayingMode] = useState<"hit" | "context" | null>(null);
+  const [snippetSpeed, setSnippetSpeed] = useState<1 | 0.5>(1);
   const [snippetError, setSnippetError] = useState<string | null>(null);
+  const playTimerRef = useRef<number | null>(null);
+
+  const hasSubdivisions = useMemo(
+    () => fullReport.beats.some((b) => (b.subIndex ?? 0) > 0),
+    [fullReport.beats]
+  );
 
   useEffect(() => {
+    setFullReport(initialReport);
     setReport(initialReport);
+    setOnlyDownbeats(false);
     setSelectedIdx(null);
     setWaveform(null);
     setSnippetError(null);
@@ -144,6 +184,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       .catch(() => setHasAudio(false));
 
     return () => {
+      if (playTimerRef.current !== null) {
+        window.clearTimeout(playTimerRef.current);
+        playTimerRef.current = null;
+      }
       invoke("stop_beat_snippet").catch(() => {});
     };
   }, [initialReport]);
@@ -172,30 +216,63 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     };
   }, [hasAudio, selectedBeat, report.toleranceMs]);
 
-  const handlePreviewTolerance = async (newTol: number) => {
+  const applyReportView = async (source: SessionReport, tol: number, downbeatsOnly: boolean) => {
     try {
-      const updated = await invoke<SessionReport>("recalculate_report", {
-        report,
-        newToleranceMs: newTol,
+      const updatedFull = await invoke<SessionReport>("recalculate_report", {
+        report: source,
+        newToleranceMs: tol,
       });
-      setReport(updated);
+      setFullReport(updatedFull);
+      if (downbeatsOnly) {
+        const filtered = await invoke<SessionReport>("recalculate_report", {
+          report: {
+            ...updatedFull,
+            beats: updatedFull.beats.filter((b) => (b.subIndex ?? 0) === 0),
+          },
+          newToleranceMs: tol,
+        });
+        setReport(filtered);
+      } else {
+        setReport(updatedFull);
+      }
     } catch {
       // ignore
     }
   };
 
-  const handlePlaySnippet = async () => {
+  const handlePreviewTolerance = async (newTol: number) => {
+    await applyReportView(fullReport, newTol, onlyDownbeats);
+  };
+
+  const handleToggleOnlyDownbeats = async (next: boolean) => {
+    setOnlyDownbeats(next);
+    setSelectedIdx(null);
+    await applyReportView(fullReport, fullReport.toleranceMs, next);
+  };
+
+  const handlePlaySnippet = async (mode: "hit" | "context", speedOverride?: 1 | 0.5) => {
     if (!selectedBeat) return;
     setSnippetError(null);
-    setIsPlayingSnippet(true);
+    const speed = mode === "hit" ? (speedOverride ?? snippetSpeed) : 1;
+    setPlayingMode(mode);
+    if (playTimerRef.current !== null) {
+      window.clearTimeout(playTimerRef.current);
+      playTimerRef.current = null;
+    }
     try {
       await invoke("play_beat_snippet", {
         targetMs: selectedBeat.targetMs,
+        mode,
+        speed,
         outputDevice: selectedOutput || null,
       });
-      window.setTimeout(() => setIsPlayingSnippet(false), 2050);
+      const durationMs = mode === "context" ? 2050 : Math.round(280 / speed) + 80;
+      playTimerRef.current = window.setTimeout(() => {
+        setPlayingMode(null);
+        playTimerRef.current = null;
+      }, durationMs);
     } catch (e) {
-      setIsPlayingSnippet(false);
+      setPlayingMode(null);
       setSnippetError(String(e));
     }
   };
@@ -256,7 +333,27 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
             {bpmLabel} · {Math.round(report.durationSec)} сек · допуск ±{report.toleranceMs} мс
           </div>
         </div>
-        <div className="row">
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          {hasSubdivisions && (
+            <div className="pill-group" style={{ gap: 4 }}>
+              <button
+                type="button"
+                className={`pill ${!onlyDownbeats ? "active" : ""}`}
+                style={{ padding: "5px 10px", fontSize: 12 }}
+                onClick={() => handleToggleOnlyDownbeats(false)}
+              >
+                Все ноты ({fullReport.beats.length})
+              </button>
+              <button
+                type="button"
+                className={`pill ${onlyDownbeats ? "active" : ""}`}
+                style={{ padding: "5px 10px", fontSize: 12 }}
+                onClick={() => handleToggleOnlyDownbeats(true)}
+              >
+                Только доли ({fullReport.beats.filter((b) => (b.subIndex ?? 0) === 0).length})
+              </button>
+            </div>
+          )}
           <button type="button" className="btn btn-secondary" onClick={onRepeatSession}>
             Повторить <span className="kbd">R</span>
           </button>
@@ -386,6 +483,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                 <span className="mono" style={{ fontSize: 13, fontWeight: 700 }}>
                   Блок {selectedBeat.blockIndex + 1} · Такт {selectedBeat.barIndex} · Доля{" "}
                   {selectedBeat.beatInBar + 1}
+                  {(selectedBeat.subIndex ?? 0) > 0 ? ` · саб ${(selectedBeat.subIndex ?? 0) + 1}` : ""}
                 </span>
                 <span style={{ fontSize: 12, color: "var(--muted)" }}>
                   {selectedBeat.bpm} BPM · {selectedBeat.subdivision}
@@ -427,14 +525,37 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   →
                 </button>
                 {hasAudio && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    style={{ padding: "5px 12px", fontSize: 12 }}
-                    onClick={handlePlaySnippet}
-                  >
-                    {isPlayingSnippet ? "Играет..." : "Прослушать (2 сек)"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ padding: "5px 12px", fontSize: 12 }}
+                      title="Прослушать ровно окно мини-осциллографа (±130 мс) с одним кликом в 0 мс"
+                      onClick={() => handlePlaySnippet("hit")}
+                    >
+                      {playingMode === "hit"
+                        ? "Играет..."
+                        : `▶ Удар${snippetSpeed === 0.5 ? " (0.5×)" : ""}`}
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill ${snippetSpeed === 0.5 ? "active" : ""}`}
+                      style={{ padding: "4px 9px", fontSize: 11.5 }}
+                      title="Замедлить прослушивание удара в 2 раза (0.5×), чтобы лучше слышать флэм"
+                      onClick={() => setSnippetSpeed((s) => (s === 1 ? 0.5 : 1))}
+                    >
+                      {snippetSpeed === 0.5 ? "0.5×" : "1×"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "5px 10px", fontSize: 12 }}
+                      title="Прослушать контекст ±1 сек вокруг доли (искомый клик выделен высоким тоном)"
+                      onClick={() => handlePlaySnippet("context")}
+                    >
+                      {playingMode === "context" ? "Играет..." : "Контекст (2 сек)"}
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -474,6 +595,54 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           </div>
         )}
       </div>
+
+      {hasSubdivisions && (() => {
+        const downbeats = fullReport.beats.filter((b) => (b.subIndex ?? 0) === 0);
+        const offbeats = fullReport.beats.filter((b) => (b.subIndex ?? 0) > 0);
+        const evenStrokes = fullReport.beats.filter((b) => ((b.subIndex ?? 0) % 2) === 0);
+        const oddStrokes = fullReport.beats.filter((b) => ((b.subIndex ?? 0) % 2) === 1);
+        const groups = [
+          { label: "Сильные доли (в клик)", stats: summarizeBeatGroup(downbeats) },
+          { label: "Слабые ноты (сабдивижены)", stats: summarizeBeatGroup(offbeats) },
+          ...(oddStrokes.length > 0
+            ? [
+                { label: "Чётные удары (downstroke)", stats: summarizeBeatGroup(evenStrokes) },
+                { label: "Нечётные удары (upstroke)", stats: summarizeBeatGroup(oddStrokes) },
+              ]
+            : []),
+        ];
+        return (
+          <div className="card">
+            <div className="card-title">Ровность сабдивиженов (сильные vs слабые)</div>
+            <div className={groups.length > 2 ? "grid-4" : "grid-2"}>
+              {groups.map(({ label, stats }) => (
+                <div key={label} className="kpi-card">
+                  <div className="kpi-label">{label}</div>
+                  <div
+                    className={`kpi-value ${
+                      stats.hitRate >= 80
+                        ? "text-good"
+                        : stats.hitRate >= 55
+                        ? "text-warn"
+                        : "text-bad"
+                    }`}
+                    style={{ fontSize: 20 }}
+                  >
+                    {stats.hitRate.toFixed(1)}%
+                  </div>
+                  <div className="kpi-sub mono">
+                    {formatOffset(stats.meanOffsetMs)}
+                    {stats.stdDevMs !== null ? ` · ±${stats.stdDevMs.toFixed(1)} мс` : ""}
+                  </div>
+                  <div className="kpi-sub">
+                    {stats.hits} из {stats.total} нот
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {report.audibleStats && (
         <div className="card">

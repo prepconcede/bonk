@@ -18,6 +18,7 @@ pub struct TransientDetectorConfig {
     pub min_ioi_ms: f64,
     pub threshold_multiplier: f32,
     pub noise_floor_db: f32,
+    pub decay_mask_scale: f32,
 }
 
 impl Default for TransientDetectorConfig {
@@ -32,6 +33,7 @@ impl Default for TransientDetectorConfig {
             min_ioi_ms: 25.0,
             threshold_multiplier: 1.8,
             noise_floor_db: -48.0,
+            decay_mask_scale: 0.32,
         }
     }
 }
@@ -150,8 +152,9 @@ pub fn detect_onsets(
         // Post-onset decay masking: suppress small string-tail/fret buzz artifacts for ~150 ms
         // after a strong pick attack, while still letting real rapid notes (1/16, 1/32) through.
         let dt_ms = (dt_samples as f64) * 1000.0 / (sample_rate as f64);
-        if dt_ms < 220.0 && last_onset_strength > 0.0 {
-            let decay_mask = last_onset_strength * 0.32 * ((-dt_ms / 110.0).exp() as f32);
+        if dt_ms < 220.0 && last_onset_strength > 0.0 && cfg.decay_mask_scale > 0.0 {
+            let decay_mask =
+                last_onset_strength * cfg.decay_mask_scale * ((-dt_ms / 110.0).exp() as f32);
             if val < decay_mask {
                 continue;
             }

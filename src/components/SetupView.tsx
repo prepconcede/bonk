@@ -804,6 +804,60 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </button>
               ))}
             </div>
+            <label
+              className="row"
+              style={{
+                marginTop: 6,
+                gap: 8,
+                cursor: "pointer",
+                fontSize: 12.5,
+                color: "var(--text)",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(config.clickSubdivisions)}
+                onChange={(e) =>
+                  onChangeConfig({ ...config, clickSubdivisions: e.target.checked })
+                }
+                style={{ width: 15, height: 15, accentColor: "var(--accent)", cursor: "pointer" }}
+              />
+              <span>Кликать сабдивижены в метрономе</span>
+            </label>
+            {config.clickSubdivisions && (
+              <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                Тихие щелчки между долями (включая 2 такта привыкания): 1-я доля — сильный акцент,
+                четверти — средний, сабдивижены — тише.
+              </span>
+            )}
+            <label
+              className="row"
+              style={{
+                marginTop: 4,
+                gap: 8,
+                cursor: "pointer",
+                fontSize: 12.5,
+                color: "var(--text)",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(config.scoreSubdivisions)}
+                onChange={(e) =>
+                  onChangeConfig({ ...config, scoreSubdivisions: e.target.checked })
+                }
+                style={{ width: 15, height: 15, accentColor: "var(--accent)", cursor: "pointer" }}
+              />
+              <span>Оценивать попадания в сабдивижены</span>
+            </label>
+            {config.scoreSubdivisions && (
+              <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                Отслеживает каждую ноту внутри доли (1/8, 1/16, 1/32, триоли) с разбором сильных vs
+                слабых ударов. Лучше всего работает на ровном штрихе в умеренных темпах.
+              </span>
+            )}
           </div>
 
           <div className="field">

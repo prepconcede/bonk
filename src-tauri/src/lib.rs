@@ -244,8 +244,13 @@ fn delete_session(state: State<'_, AppState>, session_id: i64) -> Result<(), Str
 }
 
 #[tauri::command]
-fn get_history_analytics(state: State<'_, AppState>) -> Result<HistoryAnalytics, String> {
-    state.db.get_history_analytics(40)
+fn get_history_analytics(
+    state: State<'_, AppState>,
+    only_downbeats: Option<bool>,
+) -> Result<HistoryAnalytics, String> {
+    state
+        .db
+        .get_history_analytics(40, only_downbeats.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -361,9 +366,18 @@ fn get_beat_waveform(
 fn play_beat_snippet(
     state: State<'_, AppState>,
     target_ms: f64,
+    mode: Option<String>,
+    speed: Option<f64>,
     output_device: Option<String>,
 ) -> Result<(), String> {
     state.stop_snippet_inner();
+
+    let half_window_ms = if mode.as_deref() == Some("context") {
+        1000.0
+    } else {
+        130.0
+    };
+    let play_speed = speed.unwrap_or(1.0).clamp(0.25, 1.0);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     {
@@ -371,7 +385,14 @@ fn play_beat_snippet(
         let audio = guard
             .as_ref()
             .ok_or_else(|| "Аудио этой сессии недоступно в памяти".to_string())?;
-        audio::spawn_beat_snippet(audio, target_ms, output_device, Arc::clone(&stop_flag))?;
+        audio::spawn_beat_snippet(
+            audio,
+            target_ms,
+            half_window_ms,
+            play_speed,
+            output_device,
+            Arc::clone(&stop_flag),
+        )?;
     }
 
     if let Ok(mut guard) = state.snippet_stop.lock() {

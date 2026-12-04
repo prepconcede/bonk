@@ -70,6 +70,8 @@ const DEFAULT_CONFIG: SessionConfig = {
   rampStepBpm: 5,
   rampEveryBars: 4,
   adaptiveStrategy: "speedTrainer",
+  clickSubdivisions: false,
+  scoreSubdivisions: false,
 };
 
 function loadStoredConfig(): SessionConfig {
@@ -147,6 +149,7 @@ export const App: React.FC = () => {
   const [report, setReport] = useState<SessionReport | null>(null);
   const [history, setHistory] = useState<SessionSummary[]>([]);
   const [analytics, setAnalytics] = useState<HistoryAnalytics | null>(null);
+  const [historyOnlyDownbeats, setHistoryOnlyDownbeats] = useState<boolean>(false);
   const [gamification, setGamification] = useState<GamificationSummary | null>(null);
   const [newlyUnlocked, setNewlyUnlocked] = useState<Trophy[]>([]);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => {
@@ -246,11 +249,12 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [reminder, gamification]);
 
-  const loadHistory = useCallback(async (checkNewUnlocks = false) => {
+  const loadHistory = useCallback(async (checkNewUnlocks = false, onlyDownbeatsOverride?: boolean) => {
+    const onlyDownbeats = onlyDownbeatsOverride ?? historyOnlyDownbeats;
     try {
       const [list, stats, gam] = await Promise.all([
         invoke<SessionSummary[]>("list_sessions"),
-        invoke<HistoryAnalytics>("get_history_analytics"),
+        invoke<HistoryAnalytics>("get_history_analytics", { onlyDownbeats }),
         invoke<GamificationSummary>("get_gamification"),
       ]);
       setHistory(list);
@@ -282,7 +286,7 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
-  }, []);
+  }, [historyOnlyDownbeats]);
 
   useEffect(() => {
     loadDevices();
@@ -393,7 +397,7 @@ export const App: React.FC = () => {
     } catch {
       // ignore
     }
-  }, []);
+  }, [historyOnlyDownbeats]);
 
   const handleSavePreset = (name: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -614,6 +618,11 @@ export const App: React.FC = () => {
         <HistoryView
           sessions={history}
           analytics={analytics}
+          onlyDownbeats={historyOnlyDownbeats}
+          onToggleOnlyDownbeats={(next) => {
+            setHistoryOnlyDownbeats(next);
+            loadHistory(false, next);
+          }}
           onOpen={handleOpenHistorySession}
           onDelete={handleDeleteHistorySession}
           onTrainWeakSpot={handleTrainWeakSpot}

@@ -2,28 +2,36 @@ use std::f32::consts::TAU;
 
 use crate::models::{ClickEvent, ClickTimbre, GapClickMode, Subdivision};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickLevel {
+    Accent,
+    Beat,
+    Subdivision,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScheduledClick {
     pub sample_index: u64,
-    pub is_accent: bool,
+    pub level: ClickLevel,
     pub is_count_in: bool,
     pub is_audible: bool,
-    pub event_index: usize,
+    pub event_index: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
 struct ClickVoice {
     elapsed: u32,
     duration: u32,
     freq_hz: f32,
     gain: f32,
-    is_accent: bool,
+    level: ClickLevel,
     is_count_in: bool,
 }
 
 struct VoiceEngine {
     sample_rate: u32,
     timbre: ClickTimbre,
-    active_voice: Option<ClickVoice>,
+    voices: [Option<ClickVoice>; 4],
     noise_state: u32,
     prev_noise: f32,
 }
@@ -33,7 +41,7 @@ impl VoiceEngine {
         Self {
             sample_rate,
             timbre,
-            active_voice: None,
+            voices: [None; 4],
             noise_state: 0x1234_5678,
             prev_noise: 0.0,
         }
@@ -50,120 +58,159 @@ impl VoiceEngine {
     }
 
     #[inline]
-    fn trigger(&mut self, is_accent: bool, is_count_in: bool) {
-        let (freq_hz, gain, dur_ms) = match self.timbre {
-            ClickTimbre::Sine => {
-                if is_count_in && is_accent {
-                    (1950.0, 0.80, 14.0)
-                } else if is_count_in {
-                    (1300.0, 0.50, 11.0)
-                } else if is_accent {
-                    (1550.0, 0.78, 13.0)
-                } else {
-                    (950.0, 0.45, 10.0)
-                }
+    fn trigger(&mut self, level: ClickLevel, is_count_in: bool) {
+        let (freq_hz, gain, dur_ms) = match (self.timbre, level) {
+            (ClickTimbre::Sine, ClickLevel::Accent) => {
+                if is_count_in { (1950.0, 0.80, 14.0) } else { (1550.0, 0.78, 13.0) }
             }
-            ClickTimbre::Woodblock => {
-                if is_count_in && is_accent {
-                    (1180.0, 0.85, 30.0)
-                } else if is_count_in {
-                    (920.0, 0.58, 24.0)
-                } else if is_accent {
-                    (1040.0, 0.82, 28.0)
-                } else {
-                    (780.0, 0.55, 22.0)
-                }
+            (ClickTimbre::Sine, ClickLevel::Beat) => {
+                if is_count_in { (1300.0, 0.50, 11.0) } else { (950.0, 0.45, 10.0) }
             }
-            ClickTimbre::Rimshot => {
-                if is_count_in && is_accent {
-                    (1800.0, 0.85, 24.0)
-                } else if is_count_in {
-                    (1350.0, 0.55, 18.0)
-                } else if is_accent {
-                    (1650.0, 0.82, 24.0)
-                } else {
-                    (1150.0, 0.52, 18.0)
-                }
+            (ClickTimbre::Sine, ClickLevel::Subdivision) => {
+                if is_count_in { (1050.0, 0.24, 6.5) } else { (760.0, 0.22, 6.0) }
             }
-            ClickTimbre::HiHat => {
-                if is_count_in && is_accent {
-                    (4400.0, 0.78, 36.0)
-                } else if is_count_in {
-                    (3900.0, 0.48, 20.0)
-                } else if is_accent {
-                    (4100.0, 0.72, 34.0)
-                } else {
-                    (3600.0, 0.44, 18.0)
-                }
+            (ClickTimbre::Woodblock, ClickLevel::Accent) => {
+                if is_count_in { (1180.0, 0.85, 30.0) } else { (1040.0, 0.82, 28.0) }
+            }
+            (ClickTimbre::Woodblock, ClickLevel::Beat) => {
+                if is_count_in { (920.0, 0.58, 24.0) } else { (780.0, 0.55, 22.0) }
+            }
+            (ClickTimbre::Woodblock, ClickLevel::Subdivision) => {
+                if is_count_in { (1380.0, 0.28, 11.0) } else { (1220.0, 0.25, 10.0) }
+            }
+            (ClickTimbre::Rimshot, ClickLevel::Accent) => {
+                if is_count_in { (1800.0, 0.85, 24.0) } else { (1650.0, 0.82, 24.0) }
+            }
+            (ClickTimbre::Rimshot, ClickLevel::Beat) => {
+                if is_count_in { (1350.0, 0.55, 18.0) } else { (1150.0, 0.52, 18.0) }
+            }
+            (ClickTimbre::Rimshot, ClickLevel::Subdivision) => {
+                if is_count_in { (1550.0, 0.25, 9.0) } else { (1400.0, 0.22, 8.5) }
+            }
+            (ClickTimbre::HiHat, ClickLevel::Accent) => {
+                if is_count_in { (4400.0, 0.78, 36.0) } else { (4100.0, 0.72, 34.0) }
+            }
+            (ClickTimbre::HiHat, ClickLevel::Beat) => {
+                if is_count_in { (3900.0, 0.48, 20.0) } else { (3600.0, 0.44, 18.0) }
+            }
+            (ClickTimbre::HiHat, ClickLevel::Subdivision) => {
+                if is_count_in { (4800.0, 0.24, 10.0) } else { (4500.0, 0.21, 9.0) }
             }
         };
 
-        self.active_voice = Some(ClickVoice {
+        let new_voice = ClickVoice {
             elapsed: 0,
-            duration: ((dur_ms / 1000.0) * (self.sample_rate as f32)) as u32,
+            duration: ((dur_ms / 1000.0) * (self.sample_rate as f32)).max(1.0) as u32,
             freq_hz,
             gain,
-            is_accent,
+            level,
             is_count_in,
-        });
+        };
+
+        // Insert into an empty slot, or recycle the oldest active voice
+        let mut target_idx = 0usize;
+        let mut max_elapsed = 0u32;
+        for (i, slot) in self.voices.iter().enumerate() {
+            match slot {
+                None => {
+                    target_idx = i;
+                    break;
+                }
+                Some(v) => {
+                    if v.elapsed >= max_elapsed {
+                        max_elapsed = v.elapsed;
+                        target_idx = i;
+                    }
+                }
+            }
+        }
+        self.voices[target_idx] = Some(new_voice);
     }
 
     #[inline]
     fn render_sample(&mut self) -> f32 {
-        if self.active_voice.is_none() {
+        if self.voices.iter().all(|v| v.is_none()) {
             return 0.0;
         }
         let white = self.next_noise();
         let hp_noise = (white - self.prev_noise) * 0.5;
         self.prev_noise = white;
 
-        let voice = self.active_voice.as_mut().unwrap();
-        let t = (voice.elapsed as f32) / (self.sample_rate as f32);
-        let s = match self.timbre {
-            ClickTimbre::Sine => {
-                let env = (-t * 280.0).exp();
-                (TAU * voice.freq_hz * t).sin() * env * voice.gain
-            }
-            ClickTimbre::Woodblock => {
-                let body_env = (-t * 145.0).exp();
-                let body = (TAU * voice.freq_hz * t).sin() * 0.72
-                    + (TAU * (voice.freq_hz * 1.47) * t).sin() * 0.28;
-                let click_env = (-t * 950.0).exp();
-                let transient = hp_noise * click_env * 0.35;
-                (body * body_env + transient) * voice.gain
-            }
-            ClickTimbre::Rimshot => {
-                let pitch = voice.freq_hz * (0.32 + 0.68 * (-t * 320.0).exp());
-                let body = (TAU * pitch * t).sin() * (-t * 220.0).exp();
-                let snap = hp_noise * (-t * 360.0).exp() * 0.65;
-                let boost = if voice.is_accent { 1.05 } else { 0.9 };
-                ((body * 0.55 + snap * 0.65) * voice.gain * boost).clamp(-0.98, 0.98)
-            }
-            ClickTimbre::HiHat => {
-                let decay = if voice.is_accent || voice.is_count_in {
-                    115.0
-                } else {
-                    210.0
-                };
-                let env = (-t * decay).exp();
-                let metal = (TAU * voice.freq_hz * t).sin() * 0.3
-                    + (TAU * (voice.freq_hz * 1.37) * t).sin() * 0.25
-                    + (TAU * (voice.freq_hz * 1.79) * t).sin() * 0.2;
-                ((hp_noise * 0.78 + metal * 0.32) * env * voice.gain).clamp(-0.98, 0.98)
-            }
-        };
+        let sr = self.sample_rate as f32;
+        let timbre = self.timbre;
+        let mut sum = 0.0_f32;
 
-        voice.elapsed += 1;
-        if voice.elapsed >= voice.duration {
-            self.active_voice = None;
+        for slot in &mut self.voices {
+            let Some(voice) = slot.as_mut() else {
+                continue;
+            };
+            let t = (voice.elapsed as f32) / sr;
+            let s = match timbre {
+                ClickTimbre::Sine => {
+                    let decay = if voice.level == ClickLevel::Subdivision { 420.0 } else { 280.0 };
+                    let env = (-t * decay).exp();
+                    (TAU * voice.freq_hz * t).sin() * env * voice.gain
+                }
+                ClickTimbre::Woodblock => {
+                    let decay = if voice.level == ClickLevel::Subdivision { 260.0 } else { 145.0 };
+                    let body_env = (-t * decay).exp();
+                    let body = (TAU * voice.freq_hz * t).sin() * 0.72
+                        + (TAU * (voice.freq_hz * 1.47) * t).sin() * 0.28;
+                    let click_env = (-t * 950.0).exp();
+                    let transient = hp_noise * click_env * 0.35;
+                    (body * body_env + transient) * voice.gain
+                }
+                ClickTimbre::Rimshot => {
+                    let pitch = voice.freq_hz * (0.32 + 0.68 * (-t * 320.0).exp());
+                    let body = (TAU * pitch * t).sin() * (-t * 220.0).exp();
+                    let snap = hp_noise * (-t * 360.0).exp() * 0.65;
+                    let boost = match voice.level {
+                        ClickLevel::Accent => 1.05,
+                        ClickLevel::Beat => 0.9,
+                        ClickLevel::Subdivision => 0.78,
+                    };
+                    (body * 0.55 + snap * 0.65) * voice.gain * boost
+                }
+                ClickTimbre::HiHat => {
+                    let decay = match voice.level {
+                        ClickLevel::Subdivision => 340.0,
+                        ClickLevel::Accent => 115.0,
+                        ClickLevel::Beat => if voice.is_count_in { 115.0 } else { 210.0 },
+                    };
+                    let env = (-t * decay).exp();
+                    let metal = (TAU * voice.freq_hz * t).sin() * 0.3
+                        + (TAU * (voice.freq_hz * 1.37) * t).sin() * 0.25
+                        + (TAU * (voice.freq_hz * 1.79) * t).sin() * 0.2;
+                    (hp_noise * 0.78 + metal * 0.32) * env * voice.gain
+                }
+            };
+
+            sum += s;
+            voice.elapsed += 1;
+            if voice.elapsed >= voice.duration {
+                *slot = None;
+            }
         }
-        s
+
+        sum.clamp(-0.98, 0.98)
     }
 
     #[inline]
     fn is_idle(&self) -> bool {
-        self.active_voice.is_none()
+        self.voices.iter().all(|v| v.is_none())
     }
+}
+
+/// Returns intermediate subdivision offsets (in ms, excluding 0.0) within one beat.
+fn subdivision_offsets_ms(bpm: u16, beat_unit: u8, subdivision: Subdivision) -> Vec<f64> {
+    let beat_unit_scale = 4.0 / (if beat_unit == 8 { 8.0 } else { 4.0 });
+    let beat_ms = (60_000.0 / (bpm.max(1) as f64)) * beat_unit_scale;
+    let sub_ms = subdivision.note_duration_ms(bpm);
+    if sub_ms >= beat_ms - 0.5 {
+        return Vec::new();
+    }
+    let count = ((beat_ms - 0.5) / sub_ms).floor() as usize;
+    (1..=count).map(|k| (k as f64) * sub_ms).collect()
 }
 
 pub struct ClickSynthesizer {
@@ -176,7 +223,7 @@ pub struct ClickSynthesizer {
 
 impl ClickSynthesizer {
     pub fn from_clicks(clicks: &[ClickEvent], total_duration_ms: f64, sample_rate: u32) -> Self {
-        Self::from_clicks_with_timbre(clicks, total_duration_ms, sample_rate, ClickTimbre::Sine)
+        Self::from_clicks_with_options(clicks, total_duration_ms, sample_rate, ClickTimbre::Sine, 4, false)
     }
 
     pub fn from_clicks_with_timbre(
@@ -185,19 +232,52 @@ impl ClickSynthesizer {
         sample_rate: u32,
         timbre: ClickTimbre,
     ) -> Self {
-        let schedule = clicks
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ScheduledClick {
-                sample_index: ((c.time_ms / 1000.0) * (sample_rate as f64)).round() as u64,
-                is_accent: c.is_accent,
+        Self::from_clicks_with_options(clicks, total_duration_ms, sample_rate, timbre, 4, false)
+    }
+
+    pub fn from_clicks_with_options(
+        clicks: &[ClickEvent],
+        total_duration_ms: f64,
+        sample_rate: u32,
+        timbre: ClickTimbre,
+        beat_unit: u8,
+        click_subdivisions: bool,
+    ) -> Self {
+        let sr = sample_rate as f64;
+        let mut schedule = Vec::with_capacity(clicks.len() * if click_subdivisions { 4 } else { 1 });
+
+        for (i, c) in clicks.iter().enumerate() {
+            let level = if c.is_accent {
+                ClickLevel::Accent
+            } else {
+                ClickLevel::Beat
+            };
+            schedule.push(ScheduledClick {
+                sample_index: ((c.time_ms / 1000.0) * sr).round() as u64,
+                level,
                 is_count_in: c.is_count_in,
                 is_audible: c.is_audible,
-                event_index: i,
-            })
-            .collect();
+                event_index: Some(i),
+            });
 
-        let total_samples = ((total_duration_ms / 1000.0) * (sample_rate as f64)).round() as u64;
+            if click_subdivisions && c.is_audible {
+                for off_ms in subdivision_offsets_ms(c.bpm, beat_unit, c.subdivision) {
+                    let sub_t_ms = c.time_ms + off_ms;
+                    if sub_t_ms < total_duration_ms {
+                        schedule.push(ScheduledClick {
+                            sample_index: ((sub_t_ms / 1000.0) * sr).round() as u64,
+                            level: ClickLevel::Subdivision,
+                            is_count_in: c.is_count_in,
+                            is_audible: true,
+                            event_index: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        schedule.sort_by_key(|s| s.sample_index);
+        let total_samples = ((total_duration_ms / 1000.0) * sr).round() as u64;
 
         Self {
             engine: VoiceEngine::new(sample_rate, timbre),
@@ -208,7 +288,7 @@ impl ClickSynthesizer {
         }
     }
 
-    /// Generates one mono sample and returns the index of any click event triggered on this sample.
+    /// Generates one mono sample and returns the index of any main beat event triggered on this sample.
     #[inline]
     pub fn next_sample(&mut self) -> (f32, Option<usize>) {
         let mut triggered = None;
@@ -217,10 +297,12 @@ impl ClickSynthesizer {
             && self.schedule[self.next_event_idx].sample_index <= self.current_sample
         {
             let ev = &self.schedule[self.next_event_idx];
-            triggered = Some(ev.event_index);
+            if ev.event_index.is_some() {
+                triggered = ev.event_index;
+            }
 
             if ev.is_audible {
-                self.engine.trigger(ev.is_accent, ev.is_count_in);
+                self.engine.trigger(ev.level, ev.is_count_in);
             }
             self.next_event_idx += 1;
         }
@@ -259,6 +341,11 @@ pub struct LiveMetronome {
     pub current_sample: u64,
     next_click_sample_f64: f64,
     active_elapsed_ms: f64,
+    click_subdivisions: bool,
+    sub_remaining: u8,
+    sub_step_samples_f64: f64,
+    next_sub_sample_f64: f64,
+    sub_is_count_in: bool,
 }
 
 impl LiveMetronome {
@@ -304,6 +391,11 @@ impl LiveMetronome {
             current_sample: 0,
             next_click_sample_f64: lead_in,
             active_elapsed_ms: 0.0,
+            click_subdivisions: false,
+            sub_remaining: 0,
+            sub_step_samples_f64: 0.0,
+            next_sub_sample_f64: 0.0,
+            sub_is_count_in: false,
         }
     }
 
@@ -314,6 +406,11 @@ impl LiveMetronome {
 
     pub fn with_beat_unit(mut self, beat_unit: u8) -> Self {
         self.beat_unit = if beat_unit == 8 { 8 } else { 4 };
+        self
+    }
+
+    pub fn with_click_subdivisions(mut self, enabled: bool) -> Self {
+        self.click_subdivisions = enabled;
         self
     }
 
@@ -407,7 +504,28 @@ impl LiveMetronome {
             };
 
             if is_audible {
-                self.engine.trigger(is_accent, effective_count_in);
+                let level = if is_accent {
+                    ClickLevel::Accent
+                } else {
+                    ClickLevel::Beat
+                };
+                self.engine.trigger(level, effective_count_in);
+            }
+
+            // Schedule intermediate subdivision clicks within this beat (including count-in)
+            self.sub_remaining = 0;
+            if self.click_subdivisions && is_audible {
+                let sub_ms = self.subdivision.note_duration_ms(self.current_bpm);
+                if sub_ms < beat_ms - 0.5 {
+                    let count = ((beat_ms - 0.5) / sub_ms).floor() as u8;
+                    if count > 0 {
+                        self.sub_remaining = count;
+                        self.sub_step_samples_f64 = (sub_ms / 1000.0) * (self.sample_rate as f64);
+                        self.next_sub_sample_f64 =
+                            self.next_click_sample_f64 + self.sub_step_samples_f64;
+                        self.sub_is_count_in = effective_count_in;
+                    }
+                }
             }
 
             if !effective_count_in {
@@ -437,6 +555,15 @@ impl LiveMetronome {
             // Schedule next beat sample using exact floating-point accumulator
             self.next_click_sample_f64 += (beat_ms / 1000.0) * (self.sample_rate as f64);
             emitted = Some(ev);
+        }
+
+        if self.sub_remaining > 0 {
+            let next_sub_idx = self.next_sub_sample_f64.round() as u64;
+            if self.current_sample >= next_sub_idx {
+                self.engine.trigger(ClickLevel::Subdivision, self.sub_is_count_in);
+                self.sub_remaining -= 1;
+                self.next_sub_sample_f64 += self.sub_step_samples_f64;
+            }
         }
 
         let sample = self.engine.render_sample();

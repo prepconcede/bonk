@@ -211,6 +211,12 @@ pub struct SessionConfig {
     /// Strategy for Adaptive mode: SpeedTrainer (push higher) or SweetSpot (find & lock best tempo)
     #[serde(default)]
     pub adaptive_strategy: AdaptiveStrategy,
+    /// Play quieter subdivision clicks (1/8, 1/16, 1/32, triplets) between quarter beats
+    #[serde(default)]
+    pub click_subdivisions: bool,
+    /// Evaluate timing accuracy on every subdivision note (not just quarter/main beats)
+    #[serde(default)]
+    pub score_subdivisions: bool,
 }
 
 fn default_ramp_every_bars() -> u8 {
@@ -303,6 +309,9 @@ pub struct BeatResult {
     pub block_index: usize,
     pub bar_index: u8,
     pub beat_in_bar: u8,
+    /// 0 = main beat (downbeat/quarter), 1..N-1 = intermediate subdivision within the beat
+    #[serde(default)]
+    pub sub_index: u8,
     pub bpm: u16,
     pub subdivision: Subdivision,
     pub target_ms: f64,
@@ -454,4 +463,6 @@ pub struct HistoryAnalytics {
     pub weak_spot: Option<WeakSpotRecommendation>,
     #[serde(default)]
     pub practice_vs_exam: Option<PracticeVsExamComparison>,
+    #[serde(default)]
+    pub has_subdivision_data: bool,
 }

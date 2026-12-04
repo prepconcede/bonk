@@ -14,8 +14,11 @@ pub use gamification::{
     compute_gamification, DayActivity, ExamSessionSnapshot, ExamStreakInfo, GamificationSummary,
     Trophy, TrophyRarity,
 };
-pub use live::{score_live_beat, AdaptiveDecision, AdaptiveTempoController, RampController};
-pub use metronome::{ClickSynthesizer, LiveMetronome};
+pub use live::{
+    score_live_beat, score_live_subdivisions, AdaptiveDecision, AdaptiveTempoController,
+    RampController,
+};
+pub use metronome::{ClickLevel, ClickSynthesizer, LiveMetronome};
 pub use models::*;
 pub use scheduler::generate_session_plan;
 pub use transient::{detect_onsets, estimate_calibration_latency, DetectedOnset, TransientDetectorConfig};
@@ -94,6 +97,8 @@ mod tests {
             ramp_step_bpm: 5,
             ramp_every_bars: 4,
             adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+            click_subdivisions: false,
+            score_subdivisions: false,
         };
         let plan = generate_session_plan(&config, Some(42));
         let scored: Vec<f64> = plan
@@ -163,6 +168,8 @@ mod tests {
             ramp_step_bpm: 5,
             ramp_every_bars: 4,
             adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+            click_subdivisions: false,
+            score_subdivisions: false,
         };
         let plan = generate_session_plan(&config, Some(7));
 
@@ -298,6 +305,8 @@ mod tests {
             ramp_step_bpm: 5,
             ramp_every_bars: 4,
             adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+            click_subdivisions: false,
+            score_subdivisions: false,
         };
         let plan = generate_session_plan(&config, Some(11));
         let active: Vec<&ClickEvent> = plan.clicks.iter().filter(|c| !c.is_count_in).collect();
@@ -342,6 +351,8 @@ mod tests {
             ramp_step_bpm: 5,
             ramp_every_bars: 4,
             adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+            click_subdivisions: false,
+            score_subdivisions: false,
         };
         let plan = generate_session_plan(&config, Some(5));
         // Sequence: 1/4, 1/8T, 1/16, 1/8T, 1/4 -> 5 steps * 2 bars = 10 active bars in 1 block
@@ -399,6 +410,7 @@ mod tests {
                 block_index: 0,
                 bar_index: if i < 6 { 1 } else { 2 },
                 beat_in_bar: (i % 4) as u8,
+                sub_index: 0,
                 bpm: 100,
                 subdivision: Subdivision::Quarter,
                 target_ms: i as f64 * 600.0,
@@ -415,6 +427,7 @@ mod tests {
                 block_index: 1,
                 bar_index: if i < 6 { 5 } else { 6 },
                 beat_in_bar: (i % 4) as u8,
+                sub_index: 0,
                 bpm: 130,
                 subdivision: Subdivision::Sixteenth,
                 target_ms: 10_000.0 + i as f64 * 460.0,
@@ -545,6 +558,7 @@ mod tests {
             block_index: 0,
             bar_index: 1,
             beat_in_bar: 0,
+            sub_index: 0,
             bpm,
             subdivision: Subdivision::Quarter,
             target_ms: 0.0,
@@ -615,6 +629,7 @@ mod tests {
                     block_index: 0,
                     bar_index: 1,
                     beat_in_bar: (i % 4) as u8,
+                    sub_index: 0,
                     bpm: 90,
                     subdivision: Subdivision::Quarter,
                     target_ms: i as f64 * 600.0,
@@ -634,6 +649,7 @@ mod tests {
                     block_index: 0,
                     bar_index: 1,
                     beat_in_bar: (i % 4) as u8,
+                    sub_index: 0,
                     bpm: 110,
                     subdivision: Subdivision::Quarter,
                     target_ms: i as f64 * 545.0,
@@ -692,6 +708,7 @@ mod tests {
             block_index: 0,
             bar_index: 1,
             beat_in_bar: 0,
+            sub_index: 0,
             bpm,
             subdivision: Subdivision::Quarter,
             target_ms: 0.0,
@@ -777,6 +794,7 @@ mod tests {
             block_index: 0,
             bar_index: 1,
             beat_in_bar: 0,
+            sub_index: 0,
             bpm: 95,
             subdivision: Subdivision::Quarter,
             target_ms: 0.0,
@@ -921,6 +939,8 @@ mod tests {
             ramp_step_bpm: 5,
             ramp_every_bars: 4,
             adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+            click_subdivisions: false,
+            score_subdivisions: false,
         };
         let plan = generate_session_plan(&config, Some(99));
         // At 120 BPM with beat_unit=8, each 8th-note beat is 250 ms
@@ -930,5 +950,183 @@ mod tests {
         // Count-in has 2 bars * 7 beats = 14 clicks
         let ci_count = plan.clicks.iter().filter(|c| c.block_index == 0 && c.is_count_in).count();
         assert_eq!(ci_count, 14);
+    }
+
+    #[test]
+    fn click_synthesizer_emits_audible_subdivision_clicks_including_count_in() {
+        let sr = 48_000;
+        let click = ClickEvent {
+            time_ms: 0.0,
+            active_elapsed_ms: 0.0,
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            is_count_in: true,
+            is_accent: true,
+            is_audible: true,
+            is_scored_downbeat: false,
+            bpm: 120, // 500 ms per quarter; 1/16 = 125 ms -> sub clicks at 125, 250, 375 ms
+            subdivision: Subdivision::Sixteenth,
+        };
+        let mut synth = ClickSynthesizer::from_clicks_with_options(
+            &[click],
+            500.0,
+            sr,
+            ClickTimbre::Sine,
+            4,
+            true,
+        );
+        let mut main_events = 0usize;
+        let mut samples = Vec::new();
+        while !synth.is_finished() {
+            let (s, ev) = synth.next_sample();
+            assert!(s.is_finite() && s.abs() <= 1.0);
+            if ev.is_some() {
+                main_events += 1;
+            }
+            samples.push(s);
+        }
+        // Only the main beat emits an event_index; subdivision clicks stay silent to the tick stream
+        assert_eq!(main_events, 1);
+
+        // Verify audio energy exists right at 125 ms, 250 ms, 375 ms (the 3 intermediate 1/16 clicks)
+        for sub_ms in [125.0, 250.0, 375.0] {
+            let idx = ((sub_ms / 1000.0) * (sr as f64)).round() as usize;
+            let peak = samples[idx..(idx + 120).min(samples.len())]
+                .iter()
+                .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+            assert!(
+                peak > 0.08 && peak < 0.5,
+                "expected quieter subdivision click at {sub_ms} ms, got peak={peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_metronome_produces_subdivision_clicks_without_extra_events() {
+        let sr = 48_000;
+        let mut metro = LiveMetronome::new(
+            sr,
+            120,
+            4,
+            vec![0, 1, 2, 3],
+            GapClickMode::Off,
+            Subdivision::Eighth,
+            ClickTimbre::Woodblock,
+            1,
+        )
+        .with_click_subdivisions(true);
+
+        let mut samples = Vec::with_capacity(sr as usize);
+        let mut beat_events = 0usize;
+        // 1 second at 120 BPM = 2 beats (at 40 ms and 540 ms) + 2 intermediate 1/8 clicks (290 ms, 790 ms)
+        for _ in 0..sr {
+            let (s, ev) = metro.next_sample();
+            if ev.is_some() {
+                beat_events += 1;
+            }
+            samples.push(s);
+        }
+        assert_eq!(beat_events, 2);
+        // Check intermediate 1/8 click at ~290 ms (during count-in!)
+        let idx = ((290.0 / 1000.0) * (sr as f64)).round() as usize;
+        let peak = samples[idx..(idx + 200).min(samples.len())]
+            .iter()
+            .fold(0.0_f32, |acc, &x| acc.max(x.abs()));
+        assert!(peak > 0.05, "expected audible count-in subdivision click at 290ms, got peak={peak}");
+    }
+
+    #[test]
+    fn analyzer_scores_all_sixteenth_subdivisions_one_to_one() {
+        let config = SessionConfig {
+            min_bpm: 120,
+            max_bpm: 120,
+            duration_sec: 4,
+            subdivisions: vec![Subdivision::Sixteenth],
+            tolerance_ms: 10.0,
+            beats_per_bar: 4,
+            beat_unit: 4,
+            active_click_beats: None,
+            min_active_bars: 2,
+            max_active_bars: 2,
+            noise_floor_db: -48.0,
+            detector_sensitivity: 1.8,
+            gap_click: GapClickMode::Off,
+            training_mode: TrainingMode::RandomBlocks,
+            pyramid_bars_per_step: 2,
+            click_timbre: ClickTimbre::Sine,
+            start_bpm: None,
+            adaptive_step_bpm: 5,
+            adaptive_eval_bars: 2,
+            adaptive_down_threshold: 60.0,
+            adaptive_up_threshold: 85.0,
+            show_live_feedback: true,
+            ramp_end_bpm: None,
+            ramp_step_bpm: 5,
+            ramp_every_bars: 4,
+            adaptive_strategy: AdaptiveStrategy::SpeedTrainer,
+            click_subdivisions: false,
+            score_subdivisions: true,
+        };
+        let plan = generate_session_plan(&config, Some(12));
+        let scored_downbeats: Vec<&ClickEvent> = plan
+            .clicks
+            .iter()
+            .filter(|c| c.is_scored_downbeat)
+            .collect();
+        assert!(!scored_downbeats.is_empty());
+
+        // Simulate perfect downstrokes (sub 0, 2: +1ms) and slightly rushing upstrokes (sub 1, 3: -6ms)
+        let latency = 20.0;
+        let sub_ms = 125.0; // 120 BPM 1/16
+        let mut onsets = Vec::new();
+        for c in &scored_downbeats {
+            for s in 0..4u8 {
+                let err = if s % 2 == 0 { 1.0 } else { -6.0 };
+                onsets.push(c.time_ms + (s as f64) * sub_ms + latency + err);
+            }
+        }
+
+        let report = analyze_with_onsets(&plan, &onsets, latency, None, "2026-12-04T00:00:00Z".into());
+        assert_eq!(report.total_beats, scored_downbeats.len() * 4);
+        assert_eq!(report.missed_beats, 0);
+        assert_eq!(report.hits, report.total_beats);
+        assert!(report.beats.iter().any(|b| b.sub_index == 3));
+    }
+
+    #[test]
+    fn score_live_subdivisions_evaluates_all_notes_in_beat() {
+        let sr = 48_000;
+        let latency = 25.0;
+        let target_ms = 800.0;
+        // 100 BPM -> quarter = 600 ms, 1/8T = 200 ms -> 3 notes at 800, 1000, 1200 ms
+        let expected_audio = vec![800.0 + latency + 2.0, 1000.0 + latency - 4.0, 1200.0 + latency + 15.0];
+        let audio = make_pick_attack_signal(sr, 2.0, &expected_audio);
+        let click = ClickEvent {
+            time_ms: target_ms,
+            active_elapsed_ms: 800.0,
+            block_index: 0,
+            bar_index: 1,
+            beat_in_bar: 0,
+            is_count_in: false,
+            is_accent: true,
+            is_audible: true,
+            is_scored_downbeat: true,
+            bpm: 100,
+            subdivision: Subdivision::EighthTriplet,
+        };
+        let cfg = TransientDetectorConfig {
+            min_ioi_ms: 20.0,
+            decay_mask_scale: 0.16,
+            ..TransientDetectorConfig::default()
+        };
+        let res = score_live_subdivisions(&audio, sr, &click, 4, latency, 10.0, cfg);
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0].sub_index, 0);
+        assert!(res[0].is_hit);
+        assert_eq!(res[1].sub_index, 1);
+        assert!(res[1].is_hit);
+        assert_eq!(res[2].sub_index, 2);
+        assert!(!res[2].is_hit && !res[2].is_missed);
     }
 }

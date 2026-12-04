@@ -21,6 +21,7 @@ pub fn score_live_beat(
             block_index: click.block_index,
             bar_index: click.bar_index,
             beat_in_bar: click.beat_in_bar,
+            sub_index: 0,
             bpm: click.bpm,
             subdivision: click.subdivision,
             target_ms: click.time_ms,
@@ -47,6 +48,7 @@ pub fn score_live_beat(
             block_index: click.block_index,
             bar_index: click.bar_index,
             beat_in_bar: click.beat_in_bar,
+            sub_index: 0,
             bpm: click.bpm,
             subdivision: click.subdivision,
             target_ms: click.time_ms,
@@ -94,6 +96,7 @@ pub fn score_live_beat(
         block_index: click.block_index,
         bar_index: click.bar_index,
         beat_in_bar: click.beat_in_bar,
+        sub_index: 0,
         bpm: click.bpm,
         subdivision: click.subdivision,
         target_ms: click.time_ms,
@@ -103,6 +106,141 @@ pub fn score_live_beat(
         is_missed,
         is_audible: click.is_audible,
     }
+}
+
+/// Evaluates the main beat AND all intermediate subdivisions inside that beat in one local pass.
+#[allow(clippy::too_many_arguments)]
+pub fn score_live_subdivisions(
+    samples: &[f32],
+    sample_rate: u32,
+    click: &ClickEvent,
+    beat_unit: u8,
+    latency_offset_ms: f64,
+    tolerance_ms: f64,
+    cfg: TransientDetectorConfig,
+) -> Vec<BeatResult> {
+    let tolerance = tolerance_ms.max(1.0);
+    let beat_unit_scale = 4.0 / (if beat_unit == 8 { 8.0 } else { 4.0 });
+    let beat_ms = (60_000.0 / (click.bpm.max(1) as f64)) * beat_unit_scale;
+    let sub_ms = click.subdivision.note_duration_ms(click.bpm).min(beat_ms);
+    let sub_count: u8 = if sub_ms < beat_ms - 0.5 {
+        (((beat_ms - 0.5) / sub_ms).floor() as u8).saturating_add(1)
+    } else {
+        1
+    };
+
+    if sub_count <= 1 {
+        return vec![score_live_beat(
+            samples,
+            sample_rate,
+            click,
+            latency_offset_ms,
+            tolerance_ms,
+            cfg,
+        )];
+    }
+
+    let search_radius_ms = (0.45 * sub_ms).min(100.0).max(5.0);
+    let first_audio_ms = click.time_ms + latency_offset_ms;
+    let last_audio_ms = click.time_ms + ((sub_count - 1) as f64) * sub_ms + latency_offset_ms;
+
+    let make_missed = |sub_idx: u8| BeatResult {
+        block_index: click.block_index,
+        bar_index: click.bar_index,
+        beat_in_bar: click.beat_in_bar,
+        sub_index: sub_idx,
+        bpm: click.bpm,
+        subdivision: click.subdivision,
+        target_ms: click.time_ms + (sub_idx as f64) * sub_ms,
+        detected_ms: None,
+        delta_ms: None,
+        is_hit: false,
+        is_missed: true,
+        is_audible: click.is_audible,
+    };
+
+    if sample_rate == 0 || samples.is_empty() {
+        return (0..sub_count).map(make_missed).collect();
+    }
+
+    let pre_ms = 320.0;
+    let post_ms = (search_radius_ms + 120.0).max(180.0);
+    let win_start_ms = (first_audio_ms - pre_ms).max(0.0);
+    let win_end_ms = last_audio_ms + post_ms;
+
+    let sr = sample_rate as f64;
+    let s0 = ((win_start_ms / 1000.0) * sr).floor() as usize;
+    let s1 = (((win_end_ms / 1000.0) * sr).ceil() as usize).min(samples.len());
+    if s0 >= s1 || (s1 - s0) < cfg.window_size * 2 {
+        return (0..sub_count).map(make_missed).collect();
+    }
+
+    let actual_win_start_ms = (s0 as f64) * 1000.0 / sr;
+    let onsets = detect_onsets(&samples[s0..s1], sample_rate, cfg);
+    let mut used = vec![false; onsets.len()];
+    let mut out = Vec::with_capacity(sub_count as usize);
+
+    for sub_idx in 0..sub_count {
+        let target_ms = click.time_ms + (sub_idx as f64) * sub_ms;
+        let expected_audio_ms = target_ms + latency_offset_ms;
+
+        let mut max_strength = 0.0_f32;
+        for (oi, onset) in onsets.iter().enumerate() {
+            if used[oi] {
+                continue;
+            }
+            let abs_ms = actual_win_start_ms + onset.time_ms;
+            if (abs_ms - expected_audio_ms).abs() <= search_radius_ms && onset.strength > max_strength {
+                max_strength = onset.strength;
+            }
+        }
+        let min_candidate_strength = max_strength * 0.25;
+
+        let mut closest_idx: Option<usize> = None;
+        let mut closest_delta: Option<f64> = None;
+        let mut closest_detected: Option<f64> = None;
+        for (oi, onset) in onsets.iter().enumerate() {
+            if used[oi] {
+                continue;
+            }
+            let abs_ms = actual_win_start_ms + onset.time_ms;
+            let delta = abs_ms - expected_audio_ms;
+            if delta.abs() <= search_radius_ms && onset.strength >= min_candidate_strength {
+                let is_better = match closest_delta {
+                    None => true,
+                    Some(prev) => delta.abs() < prev.abs(),
+                };
+                if is_better {
+                    closest_idx = Some(oi);
+                    closest_delta = Some(delta);
+                    closest_detected = Some(abs_ms - latency_offset_ms);
+                }
+            }
+        }
+
+        if let Some(oi) = closest_idx {
+            used[oi] = true;
+        }
+
+        let is_missed = closest_delta.is_none();
+        let is_hit = closest_delta.map(|d| d.abs() <= tolerance).unwrap_or(false);
+        out.push(BeatResult {
+            block_index: click.block_index,
+            bar_index: click.bar_index,
+            beat_in_bar: click.beat_in_bar,
+            sub_index: sub_idx,
+            bpm: click.bpm,
+            subdivision: click.subdivision,
+            target_ms,
+            detected_ms: closest_detected,
+            delta_ms: closest_delta,
+            is_hit,
+            is_missed,
+            is_audible: click.is_audible,
+        });
+    }
+
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]

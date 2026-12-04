@@ -420,6 +420,94 @@ export const LiveSessionView: React.FC<LiveSessionViewProps> = ({
       <button type="button" className="btn btn-danger" onClick={onStop}>
         Остановить и показать итоги <span className="kbd">Space</span>
       </button>
+
+      {config.scoreSubdivisions && config.showLiveFeedback && !isCountIn && (() => {
+        const recentSubs = feedbackHistory
+          .filter((f) => f.subHits && f.subHits.length > 0)
+          .slice(-4)
+          .reverse();
+        if (recentSubs.length === 0) return null;
+        const opacities = [0.94, 0.72, 0.48, 0.28];
+        return (
+          <div
+            style={{
+              position: "fixed",
+              right: 18,
+              top: 86,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              pointerEvents: "none",
+              zIndex: 20,
+              maxWidth: 240,
+            }}
+          >
+            <div
+              style={{
+                fontSize: 10,
+                letterSpacing: "0.08em",
+                textTransform: "uppercase",
+                color: "var(--muted)",
+                textAlign: "right",
+                paddingRight: 4,
+              }}
+            >
+              Сабдивижены
+            </div>
+            {recentSubs.map((item, rowIdx) => (
+              <div
+                key={`${item.blockIndex}-${item.barIndex}-${item.beatInBar}-${rowIdx}`}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "flex-end",
+                  gap: 6,
+                  padding: "5px 9px",
+                  borderRadius: 10,
+                  background: "rgba(20, 22, 30, 0.86)",
+                  border: "1px solid var(--border)",
+                  opacity: opacities[rowIdx] ?? 0.25,
+                  transition: "opacity 0.2s ease",
+                }}
+              >
+                <span className="mono" style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                  Д{item.beatInBar + 1}
+                </span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 4, justifyContent: "flex-end" }}>
+                  {(item.subHits ?? []).map((sh) => {
+                    const color = sh.isMissed
+                      ? "#f43f5e"
+                      : sh.isHit
+                      ? "#22c55e"
+                      : "#f59e0b";
+                    const txt =
+                      sh.isMissed || sh.deltaMs === null
+                        ? "×"
+                        : `${sh.deltaMs > 0 ? "+" : ""}${Math.round(sh.deltaMs)}`;
+                    return (
+                      <span
+                        key={sh.subIndex}
+                        className="mono"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          color,
+                          padding: "1px 5px",
+                          borderRadius: 6,
+                          background: "rgba(255,255,255,0.04)",
+                          border: `1px solid ${color}44`,
+                        }}
+                      >
+                        {txt}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        );
+      })()}
     </div>
   );
 };

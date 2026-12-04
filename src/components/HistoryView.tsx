@@ -12,6 +12,8 @@ import { BonkMascot } from "./BonkMascot";
 interface HistoryViewProps {
   sessions: SessionSummary[];
   analytics: HistoryAnalytics | null;
+  onlyDownbeats: boolean;
+  onToggleOnlyDownbeats: (next: boolean) => void;
   onOpen: (id: number) => void;
   onDelete: (id: number) => void;
   onTrainWeakSpot: (weak: WeakSpotRecommendation) => void;
@@ -124,6 +126,8 @@ const TrendChart: React.FC<{ analytics: HistoryAnalytics }> = ({ analytics }) =>
 export const HistoryView: React.FC<HistoryViewProps> = ({
   sessions,
   analytics,
+  onlyDownbeats,
+  onToggleOnlyDownbeats,
   onOpen,
   onDelete,
   onTrainWeakSpot,
@@ -160,6 +164,35 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {analytics && analytics.totalBeats > 0 && (
         <>
+          {analytics.hasSubdivisionData && (
+            <div
+              className="card row-between"
+              style={{ padding: "10px 16px", flexWrap: "wrap", gap: 10 }}
+            >
+              <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                Аналитика по сессиям с сабдивиженами:
+              </span>
+              <div className="pill-group" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className={`pill ${!onlyDownbeats ? "active" : ""}`}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => onToggleOnlyDownbeats(false)}
+                >
+                  Все ноты
+                </button>
+                <button
+                  type="button"
+                  className={`pill ${onlyDownbeats ? "active" : ""}`}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => onToggleOnlyDownbeats(true)}
+                >
+                  Только доли
+                </button>
+              </div>
+            </div>
+          )}
+
           {analytics.practiceVsExam && (
             <div className="card" style={{ borderColor: "rgba(34, 197, 94, 0.35)" }}>
               <div className="card-title" style={{ marginBottom: 4 }}>
