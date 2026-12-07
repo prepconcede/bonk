@@ -1,22 +1,217 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, Sample, SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, Device, Sample, SampleFormat, Stream, StreamConfig};
 use rhythm_core::{
     analyze_session, estimate_calibration_latency, estimate_loopback_latency, score_live_beat,
     score_live_subdivisions, AdaptiveDecision, AdaptiveTempoController, BlockPlan, ClickEvent,
-    ClickSynthesizer, ClickTimbre, LiveMetronome, LoopbackCalibrationError, RampController,
-    SessionConfig, SessionPlan, SessionReport, Subdivision, TrainingMode, TransientDetectorConfig,
+    ClickSynthesizer, ClickTimbre, GapClickMode, LiveMetronome, LoopbackCalibrationError,
+    RampController, SessionConfig, SessionPlan, SessionReport, Subdivision, TrainingMode,
+    TransientDetectorConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::db::Database;
 use crate::logger;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEndpointDiag {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: String,
+    pub requested_buffer_frames: Option<u32>,
+    pub fallback_to_default: bool,
+    pub first_chunk_frames: usize,
+    pub steady_chunk_frames: usize,
+    pub min_chunk_frames: usize,
+    pub max_chunk_frames: usize,
+    pub steady_buffer_ms: f64,
+    pub callbacks_observed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStreamDiagnostics {
+    pub host_name: String,
+    pub context: String,
+    pub recorded_at: String,
+    pub input: StreamEndpointDiag,
+    pub output: StreamEndpointDiag,
+    pub stream_offset_ms: f64,
+    pub cpal_playback_delta_ms: Option<f64>,
+    pub input_capture_lag_ms: Option<f64>,
+    pub applied_latency_ms: f64,
+    pub effective_latency_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+struct StreamSyncState {
+    device_name: String,
+    sample_rate: u32,
+    channels: u16,
+    sample_format: String,
+    requested_buffer_frames: Option<u32>,
+    fallback_to_default: bool,
+    callbacks_seen: u32,
+    frames_seen: u64,
+    first_chunk_frames: usize,
+    steady_chunk_frames: usize,
+    min_chunk_frames: usize,
+    max_chunk_frames: usize,
+    /// Estimated StreamInstant corresponding to frame 0 of this stream.
+    origin_instant: Option<cpal::StreamInstant>,
+    /// Diagnostic: for input, `callback - capture` (ms); for output, `playback - callback` (ms).
+    ts_delta_ms: Option<f64>,
+}
+
+impl StreamSyncState {
+    fn new(
+        device_name: String,
+        sample_rate: u32,
+        channels: u16,
+        sample_format: SampleFormat,
+        requested_buffer_frames: Option<u32>,
+        fallback_to_default: bool,
+    ) -> Self {
+        Self {
+            device_name,
+            sample_rate,
+            channels,
+            sample_format: format!("{sample_format:?}"),
+            requested_buffer_frames,
+            fallback_to_default,
+            callbacks_seen: 0,
+            frames_seen: 0,
+            first_chunk_frames: 0,
+            steady_chunk_frames: 0,
+            min_chunk_frames: usize::MAX,
+            max_chunk_frames: 0,
+            origin_instant: None,
+            ts_delta_ms: None,
+        }
+    }
+
+    fn record_input(&mut self, chunk_frames: usize, ts: cpal::InputStreamTimestamp) {
+        if chunk_frames == 0 {
+            return;
+        }
+        let frames_before = self.frames_seen;
+        self.callbacks_seen = self.callbacks_seen.saturating_add(1);
+        self.frames_seen = self.frames_seen.saturating_add(chunk_frames as u64);
+
+        if self.callbacks_seen == 1 {
+            self.first_chunk_frames = chunk_frames;
+        }
+        self.steady_chunk_frames = chunk_frames;
+        if chunk_frames < self.min_chunk_frames {
+            self.min_chunk_frames = chunk_frames;
+        }
+        if chunk_frames > self.max_chunk_frames {
+            self.max_chunk_frames = chunk_frames;
+        }
+
+        // Capture origin_instant on callback #1, and refine on callback #2..#3 where
+        // WASAPI GetBuffer QPC timestamps are guaranteed to be settled.
+        if self.callbacks_seen <= 3 && self.sample_rate > 0 {
+            let offset_dur =
+                Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
+            let lag = signed_duration_ms(ts.capture, ts.callback);
+            if let Some(lag_ms) = lag {
+                if lag_ms.abs() <= 500.0 {
+                    self.ts_delta_ms = Some(lag_ms);
+                }
+            }
+            if let Some(origin) = ts.capture.sub(offset_dur) {
+                // Only accept capture timestamp if it is reasonably close to callback timestamp
+                let capture_sane = lag.map(|m| m.abs() <= 500.0).unwrap_or(false);
+                if capture_sane {
+                    self.origin_instant = Some(origin);
+                } else if self.origin_instant.is_none() {
+                    if let Some(cb_origin) = ts.callback.sub(offset_dur) {
+                        self.origin_instant = Some(cb_origin);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_output(&mut self, chunk_frames: usize, ts: cpal::OutputStreamTimestamp) {
+        if chunk_frames == 0 {
+            return;
+        }
+        let frames_before = self.frames_seen;
+        self.callbacks_seen = self.callbacks_seen.saturating_add(1);
+        self.frames_seen = self.frames_seen.saturating_add(chunk_frames as u64);
+
+        if self.callbacks_seen == 1 {
+            self.first_chunk_frames = chunk_frames;
+            self.ts_delta_ms = signed_duration_ms(ts.callback, ts.playback);
+        }
+        self.steady_chunk_frames = chunk_frames;
+        if chunk_frames < self.min_chunk_frames {
+            self.min_chunk_frames = chunk_frames;
+        }
+        if chunk_frames > self.max_chunk_frames {
+            self.max_chunk_frames = chunk_frames;
+        }
+
+        // IMPORTANT (Windows WASAPI bug in cpal 0.15):
+        // cpal computes `ts.playback = ts.callback + frames_available / sr`.
+        // On callback #1 the render buffer is empty (padding == 0), so `frames_available` equals
+        // the entire WASAPI buffer (~20-30ms), even though sample 0 starts playing immediately at
+        // `ts.callback`. Moreover, `frames_available` on callback #1 can vary between runs on some
+        // drivers, causing ±10-15ms session-to-session calibration jumps!
+        // On Windows we therefore anchor frame 0 directly to `ts.callback` on callback #1.
+        // On macOS (CoreAudio) and other hosts, `ts.playback` is the true host playback time.
+        if self.callbacks_seen == 1 && self.sample_rate > 0 {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = frames_before;
+                self.origin_instant = Some(ts.callback);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let offset_dur =
+                    Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
+                self.origin_instant = ts.playback.sub(offset_dur).or(Some(ts.callback));
+            }
+        }
+    }
+
+    fn to_diag(&self) -> StreamEndpointDiag {
+        let min_f = if self.min_chunk_frames == usize::MAX {
+            0
+        } else {
+            self.min_chunk_frames
+        };
+        let steady_ms = if self.sample_rate > 0 {
+            (self.steady_chunk_frames as f64) * 1000.0 / (self.sample_rate as f64)
+        } else {
+            0.0
+        };
+        StreamEndpointDiag {
+            device_name: self.device_name.clone(),
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            sample_format: self.sample_format.clone(),
+            requested_buffer_frames: self.requested_buffer_frames,
+            fallback_to_default: self.fallback_to_default,
+            first_chunk_frames: self.first_chunk_frames,
+            steady_chunk_frames: self.steady_chunk_frames,
+            min_chunk_frames: min_f,
+            max_chunk_frames: self.max_chunk_frames,
+            steady_buffer_ms: (steady_ms * 100.0).round() / 100.0,
+            callbacks_observed: self.callbacks_seen,
+        }
+    }
+}
 
 fn signed_duration_ms(from: cpal::StreamInstant, to: cpal::StreamInstant) -> Option<f64> {
     if let Some(d) = to.duration_since(&from) {
@@ -28,27 +223,90 @@ fn signed_duration_ms(from: cpal::StreamInstant, to: cpal::StreamInstant) -> Opt
     }
 }
 
-/// Computes `playback_0 - capture_0` in milliseconds: how much earlier `samples[0]`
-/// was captured relative to when `synth[0]` is scheduled to play on the DAC.
-/// Eliminates the random ±1 audio buffer (~10–11 ms) offset between starting `in_stream` and `out_stream`.
+/// Computes `out_origin_0 - in_origin_0` in milliseconds: how much earlier `samples[0]`
+/// was captured relative to when `synth[0]` starts playing.
 fn compute_stream_start_offset_ms(
-    in_ts: Option<cpal::InputStreamTimestamp>,
-    out_ts: Option<cpal::OutputStreamTimestamp>,
-) -> f64 {
-    let (Some(i), Some(o)) = (in_ts, out_ts) else {
-        return 0.0;
+    in_sync: &Arc<Mutex<Option<StreamSyncState>>>,
+    out_sync: &Arc<Mutex<Option<StreamSyncState>>>,
+) -> Option<f64> {
+    let i_guard = in_sync.lock().ok()?;
+    let o_guard = out_sync.lock().ok()?;
+    let i = i_guard.as_ref()?;
+    let o = o_guard.as_ref()?;
+    let (Some(i_orig), Some(o_orig)) = (i.origin_instant, o.origin_instant) else {
+        return None;
     };
-    if let Some(ms) = signed_duration_ms(i.capture, o.playback) {
+    if let Some(ms) = signed_duration_ms(i_orig, o_orig) {
         if ms.abs() <= 500.0 {
-            return ms;
+            return Some(ms);
         }
     }
-    if let Some(ms) = signed_duration_ms(i.callback, o.callback) {
-        if ms.abs() <= 500.0 {
-            return ms;
-        }
+    Some(0.0)
+}
+
+fn build_and_store_diagnostics(
+    context: &str,
+    in_sync: &Arc<Mutex<Option<StreamSyncState>>>,
+    out_sync: &Arc<Mutex<Option<StreamSyncState>>>,
+    stream_offset_ms: f64,
+    applied_latency_ms: f64,
+    effective_latency_ms: f64,
+    last_diag: &Arc<Mutex<Option<AudioStreamDiagnostics>>>,
+) {
+    let i_state = match in_sync.lock().ok().and_then(|g| g.clone()) {
+        Some(s) => s,
+        None => return,
+    };
+    let o_state = match out_sync.lock().ok().and_then(|g| g.clone()) {
+        Some(s) => s,
+        None => return,
+    };
+    let host_name = format!("{:?}", cpal::default_host().id());
+    let diag = AudioStreamDiagnostics {
+        host_name: host_name.clone(),
+        context: context.to_string(),
+        recorded_at: chrono::Utc::now().to_rfc3339(),
+        input: i_state.to_diag(),
+        output: o_state.to_diag(),
+        stream_offset_ms: (stream_offset_ms * 100.0).round() / 100.0,
+        cpal_playback_delta_ms: o_state.ts_delta_ms.map(|v| (v * 100.0).round() / 100.0),
+        input_capture_lag_ms: i_state.ts_delta_ms.map(|v| (v * 100.0).round() / 100.0),
+        applied_latency_ms: (applied_latency_ms * 10.0).round() / 10.0,
+        effective_latency_ms: (effective_latency_ms * 100.0).round() / 100.0,
+    };
+
+    logger::log_info(&format!(
+        "audio_diag[{context}] host={host_name} | IN: '{}' {}Hz {}ch {} req={:?} first={} steady={} ({:.2}ms) min={} max={} lag={:?}ms | OUT: '{}' {}Hz {}ch {} req={:?} first={} steady={} ({:.2}ms) min={} max={} cpal_pb_delta={:?}ms | stream_offset={:.2}ms applied={:.1}ms effective={:.2}ms",
+        diag.input.device_name,
+        diag.input.sample_rate,
+        diag.input.channels,
+        diag.input.sample_format,
+        diag.input.requested_buffer_frames,
+        diag.input.first_chunk_frames,
+        diag.input.steady_chunk_frames,
+        diag.input.steady_buffer_ms,
+        diag.input.min_chunk_frames,
+        diag.input.max_chunk_frames,
+        diag.input_capture_lag_ms,
+        diag.output.device_name,
+        diag.output.sample_rate,
+        diag.output.channels,
+        diag.output.sample_format,
+        diag.output.requested_buffer_frames,
+        diag.output.first_chunk_frames,
+        diag.output.steady_chunk_frames,
+        diag.output.steady_buffer_ms,
+        diag.output.min_chunk_frames,
+        diag.output.max_chunk_frames,
+        diag.cpal_playback_delta_ms,
+        diag.stream_offset_ms,
+        diag.applied_latency_ms,
+        diag.effective_latency_ms,
+    ));
+
+    if let Ok(mut slot) = last_diag.lock() {
+        *slot = Some(diag);
     }
-    0.0
 }
 
 pub struct LastSessionAudio {
@@ -148,6 +406,19 @@ pub struct LoopbackCalibrationResult {
     pub snr_db: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunerHitPayload {
+    pub beat_num: usize,
+    pub delta_ms: Option<f64>,
+    pub raw_delta_ms: Option<f64>,
+    pub rolling_mean_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub matched_count: usize,
+    pub is_missed: bool,
+    pub current_latency_ms: f64,
+}
+
 pub fn list_audio_devices() -> Result<AudioDevicesInfo, String> {
     let host = cpal::default_host();
 
@@ -220,8 +491,9 @@ fn find_output_device(name: Option<&str>) -> Result<Device, String> {
 fn build_input_stream<F>(
     device: &Device,
     channel_index: usize,
-    first_ts: Option<Arc<Mutex<Option<cpal::InputStreamTimestamp>>>>,
-    mut on_mono: F,
+    preferred_buffer_frames: Option<u32>,
+    sync_slot: Option<Arc<Mutex<Option<StreamSyncState>>>>,
+    on_mono: F,
 ) -> Result<(Stream, u32), String>
 where
     F: FnMut(&[f32]) + Send + 'static,
@@ -231,99 +503,145 @@ where
         .map_err(|e| format!("Ошибка конфигурации входа: {e}"))?;
     let sample_format = supported.sample_format();
     let sample_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
+    let channels_u16 = supported.channels();
+    let channels = channels_u16 as usize;
     let ch = channel_index.min(channels.saturating_sub(1));
-    let config: StreamConfig = supported.into();
+    let device_name = device.name().unwrap_or_else(|_| "Unknown Input".to_string());
 
-    let err_fn = |err| {
-        eprintln!("Input stream error: {err}");
-        logger::log_error(&format!("Input stream error: {err}"));
+    let mut config: StreamConfig = supported.into();
+    let requested = preferred_buffer_frames.filter(|&f| f >= 64 && f <= 4096);
+    if let Some(frames) = requested {
+        config.buffer_size = BufferSize::Fixed(frames);
+    }
+
+    let on_mono = Arc::new(Mutex::new(on_mono));
+
+    let try_build = |cfg: &StreamConfig, fallback: bool| -> Result<Stream, cpal::BuildStreamError> {
+        if let Some(ref slot) = sync_slot {
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(StreamSyncState::new(
+                    device_name.clone(),
+                    sample_rate,
+                    channels_u16,
+                    sample_format,
+                    requested,
+                    fallback,
+                ));
+            }
+        }
+        let err_fn = |err| {
+            eprintln!("Input stream error: {err}");
+            logger::log_error(&format!("Input stream error: {err}"));
+        };
+        let cb_slot = sync_slot.clone();
+        let cb_mono = Arc::clone(&on_mono);
+
+        match sample_format {
+            SampleFormat::F32 => {
+                let mut mono = Vec::with_capacity(2048);
+                device.build_input_stream(
+                    cfg,
+                    move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                        let frames = data.len() / channels.max(1);
+                        if let Some(ref slot) = cb_slot {
+                            if let Ok(mut g) = slot.lock() {
+                                if let Some(ref mut st) = *g {
+                                    st.record_input(frames, info.timestamp());
+                                }
+                            }
+                        }
+                        mono.clear();
+                        for frame in data.chunks(channels) {
+                            mono.push(frame[ch]);
+                        }
+                        if let Ok(mut f) = cb_mono.lock() {
+                            f(&mono);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I16 => {
+                let mut mono = Vec::with_capacity(2048);
+                device.build_input_stream(
+                    cfg,
+                    move |data: &[i16], info: &cpal::InputCallbackInfo| {
+                        let frames = data.len() / channels.max(1);
+                        if let Some(ref slot) = cb_slot {
+                            if let Ok(mut g) = slot.lock() {
+                                if let Some(ref mut st) = *g {
+                                    st.record_input(frames, info.timestamp());
+                                }
+                            }
+                        }
+                        mono.clear();
+                        for frame in data.chunks(channels) {
+                            mono.push(frame[ch].to_sample::<f32>());
+                        }
+                        if let Ok(mut f) = cb_mono.lock() {
+                            f(&mono);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let mut mono = Vec::with_capacity(2048);
+                device.build_input_stream(
+                    cfg,
+                    move |data: &[u16], info: &cpal::InputCallbackInfo| {
+                        let frames = data.len() / channels.max(1);
+                        if let Some(ref slot) = cb_slot {
+                            if let Ok(mut g) = slot.lock() {
+                                if let Some(ref mut st) = *g {
+                                    st.record_input(frames, info.timestamp());
+                                }
+                            }
+                        }
+                        mono.clear();
+                        for frame in data.chunks(channels) {
+                            mono.push(frame[ch].to_sample::<f32>());
+                        }
+                        if let Ok(mut f) = cb_mono.lock() {
+                            f(&mono);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => Err(cpal::BuildStreamError::BackendSpecific {
+                err: cpal::BackendSpecificError {
+                    description: format!("Неподдерживаемый формат сэмплов входа: {other:?}"),
+                },
+            }),
+        }
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            let mut mono = Vec::with_capacity(2048);
-            let mut ts_recorded = false;
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                    if !ts_recorded && !data.is_empty() {
-                        ts_recorded = true;
-                        if let Some(ref slot) = first_ts {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(info.timestamp());
-                            }
-                        }
-                    }
-                    mono.clear();
-                    for frame in data.chunks(channels) {
-                        mono.push(frame[ch]);
-                    }
-                    on_mono(&mono);
-                },
-                err_fn,
-                None,
-            )
+    let stream = match try_build(&config, false) {
+        Ok(s) => s,
+        Err(first_err) if requested.is_some() => {
+            logger::log_warn(&format!(
+                "Input Fixed({:?}) failed on '{}': {first_err}; falling back to BufferSize::Default",
+                requested, device_name
+            ));
+            config.buffer_size = BufferSize::Default;
+            try_build(&config, true)
+                .map_err(|e| format!("Не удалось открыть аудиовход: {e}"))?
         }
-        SampleFormat::I16 => {
-            let mut mono = Vec::with_capacity(2048);
-            let mut ts_recorded = false;
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], info: &cpal::InputCallbackInfo| {
-                    if !ts_recorded && !data.is_empty() {
-                        ts_recorded = true;
-                        if let Some(ref slot) = first_ts {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(info.timestamp());
-                            }
-                        }
-                    }
-                    mono.clear();
-                    for frame in data.chunks(channels) {
-                        mono.push(frame[ch].to_sample::<f32>());
-                    }
-                    on_mono(&mono);
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let mut mono = Vec::with_capacity(2048);
-            let mut ts_recorded = false;
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], info: &cpal::InputCallbackInfo| {
-                    if !ts_recorded && !data.is_empty() {
-                        ts_recorded = true;
-                        if let Some(ref slot) = first_ts {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(info.timestamp());
-                            }
-                        }
-                    }
-                    mono.clear();
-                    for frame in data.chunks(channels) {
-                        mono.push(frame[ch].to_sample::<f32>());
-                    }
-                    on_mono(&mono);
-                },
-                err_fn,
-                None,
-            )
-        }
-        other => return Err(format!("Неподдерживаемый формат сэмплов входа: {other:?}")),
-    }
-    .map_err(|e| format!("Не удалось открыть аудиовход: {e}"))?;
+        Err(e) => return Err(format!("Не удалось открыть аудиовход: {e}")),
+    };
 
     Ok((stream, sample_rate))
 }
 
 fn build_output_stream<F>(
     device: &Device,
-    first_ts: Option<Arc<Mutex<Option<cpal::OutputStreamTimestamp>>>>,
-    mut next_mono: F,
+    preferred_buffer_frames: Option<u32>,
+    sync_slot: Option<Arc<Mutex<Option<StreamSyncState>>>>,
+    next_mono: F,
 ) -> Result<(Stream, u32), String>
 where
     F: FnMut() -> f32 + Send + 'static,
@@ -333,90 +651,129 @@ where
         .map_err(|e| format!("Ошибка конфигурации выхода: {e}"))?;
     let sample_format = supported.sample_format();
     let sample_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
-    let config: StreamConfig = supported.into();
+    let channels_u16 = supported.channels();
+    let channels = channels_u16 as usize;
+    let device_name = device.name().unwrap_or_else(|_| "Unknown Output".to_string());
 
-    let err_fn = |err| {
-        eprintln!("Output stream error: {err}");
-        logger::log_error(&format!("Output stream error: {err}"));
+    let mut config: StreamConfig = supported.into();
+    let requested = preferred_buffer_frames.filter(|&f| f >= 64 && f <= 4096);
+    if let Some(frames) = requested {
+        config.buffer_size = BufferSize::Fixed(frames);
+    }
+
+    let next_mono = Arc::new(Mutex::new(next_mono));
+
+    let try_build = |cfg: &StreamConfig, fallback: bool| -> Result<Stream, cpal::BuildStreamError> {
+        if let Some(ref slot) = sync_slot {
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(StreamSyncState::new(
+                    device_name.clone(),
+                    sample_rate,
+                    channels_u16,
+                    sample_format,
+                    requested,
+                    fallback,
+                ));
+            }
+        }
+        let err_fn = |err| {
+            eprintln!("Output stream error: {err}");
+            logger::log_error(&format!("Output stream error: {err}"));
+        };
+        let cb_slot = sync_slot.clone();
+        let cb_next = Arc::clone(&next_mono);
+
+        match sample_format {
+            SampleFormat::F32 => device.build_output_stream(
+                cfg,
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    let frames = data.len() / channels.max(1);
+                    if let Some(ref slot) = cb_slot {
+                        if let Ok(mut g) = slot.lock() {
+                            if let Some(ref mut st) = *g {
+                                st.record_output(frames, info.timestamp());
+                            }
+                        }
+                    }
+                    if let Ok(mut f) = cb_next.lock() {
+                        for frame in data.chunks_mut(channels) {
+                            let s = f();
+                            for out in frame.iter_mut() {
+                                *out = s;
+                            }
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_output_stream(
+                cfg,
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    let frames = data.len() / channels.max(1);
+                    if let Some(ref slot) = cb_slot {
+                        if let Ok(mut g) = slot.lock() {
+                            if let Some(ref mut st) = *g {
+                                st.record_output(frames, info.timestamp());
+                            }
+                        }
+                    }
+                    if let Ok(mut f) = cb_next.lock() {
+                        for frame in data.chunks_mut(channels) {
+                            let s: i16 = f().to_sample();
+                            for out in frame.iter_mut() {
+                                *out = s;
+                            }
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_output_stream(
+                cfg,
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    let frames = data.len() / channels.max(1);
+                    if let Some(ref slot) = cb_slot {
+                        if let Ok(mut g) = slot.lock() {
+                            if let Some(ref mut st) = *g {
+                                st.record_output(frames, info.timestamp());
+                            }
+                        }
+                    }
+                    if let Ok(mut f) = cb_next.lock() {
+                        for frame in data.chunks_mut(channels) {
+                            let s: u16 = f().to_sample();
+                            for out in frame.iter_mut() {
+                                *out = s;
+                            }
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => Err(cpal::BuildStreamError::BackendSpecific {
+                err: cpal::BackendSpecificError {
+                    description: format!("Неподдерживаемый формат сэмплов выхода: {other:?}"),
+                },
+            }),
+        }
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            let mut ts_recorded = false;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                    if !ts_recorded && !data.is_empty() {
-                        ts_recorded = true;
-                        if let Some(ref slot) = first_ts {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(info.timestamp());
-                            }
-                        }
-                    }
-                    for frame in data.chunks_mut(channels) {
-                        let s = next_mono();
-                        for out in frame.iter_mut() {
-                            *out = s;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
+    let stream = match try_build(&config, false) {
+        Ok(s) => s,
+        Err(first_err) if requested.is_some() => {
+            logger::log_warn(&format!(
+                "Output Fixed({:?}) failed on '{}': {first_err}; falling back to BufferSize::Default",
+                requested, device_name
+            ));
+            config.buffer_size = BufferSize::Default;
+            try_build(&config, true)
+                .map_err(|e| format!("Не удалось открыть аудиовыход: {e}"))?
         }
-        SampleFormat::I16 => {
-            let mut ts_recorded = false;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
-                    if !ts_recorded && !data.is_empty() {
-                        ts_recorded = true;
-                        if let Some(ref slot) = first_ts {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(info.timestamp());
-                            }
-                        }
-                    }
-                    for frame in data.chunks_mut(channels) {
-                        let s: i16 = next_mono().to_sample();
-                        for out in frame.iter_mut() {
-                            *out = s;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let mut ts_recorded = false;
-            device.build_output_stream(
-                &config,
-                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
-                    if !ts_recorded && !data.is_empty() {
-                        ts_recorded = true;
-                        if let Some(ref slot) = first_ts {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(info.timestamp());
-                            }
-                        }
-                    }
-                    for frame in data.chunks_mut(channels) {
-                        let s: u16 = next_mono().to_sample();
-                        for out in frame.iter_mut() {
-                            *out = s;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        other => return Err(format!("Неподдерживаемый формат сэмплов выхода: {other:?}")),
-    }
-    .map_err(|e| format!("Не удалось открыть аудиовыход: {e}"))?;
+        Err(e) => return Err(format!("Не удалось открыть аудиовыход: {e}")),
+    };
 
     Ok((stream, sample_rate))
 }
@@ -434,7 +791,7 @@ pub fn spawn_input_monitor(
         let setup = (|| {
             let dev = find_input_device(input_name.as_deref())?;
             let level = Arc::clone(&level_bits);
-            let (stream, _sr) = build_input_stream(&dev, channel_index, None, move |mono| {
+            let (stream, _sr) = build_input_stream(&dev, channel_index, None, None, move |mono| {
                 let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                 let prev = f32::from_bits(level.load(Ordering::Relaxed));
                 let smoothed = peak.max(prev * 0.82);
@@ -471,6 +828,8 @@ pub fn run_calibration_blocking(
     input_name: Option<String>,
     output_name: Option<String>,
     channel_index: usize,
+    preferred_buffer_frames: Option<u32>,
+    last_diag: Arc<Mutex<Option<AudioStreamDiagnostics>>>,
     app: AppHandle,
 ) -> Result<CalibrationResult, String> {
     let click_count = 10usize;
@@ -501,13 +860,19 @@ pub fn run_calibration_blocking(
     let in_dev = find_input_device(input_name.as_deref())?;
     let out_dev = find_output_device(output_name.as_deref())?;
 
-    let in_ts = Arc::new(Mutex::new(None));
-    let out_ts = Arc::new(Mutex::new(None));
+    let in_sync = Arc::new(Mutex::new(None));
+    let out_sync = Arc::new(Mutex::new(None));
 
     let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
-    let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, Some(Arc::clone(&in_ts)), move |mono| {
-        let _ = rec_tx.send(mono.to_vec());
-    })?;
+    let (in_stream, in_sr) = build_input_stream(
+        &in_dev,
+        channel_index,
+        preferred_buffer_frames,
+        Some(Arc::clone(&in_sync)),
+        move |mono| {
+            let _ = rec_tx.send(mono.to_vec());
+        },
+    )?;
 
     let out_sr = out_dev
         .default_output_config()
@@ -527,16 +892,21 @@ pub fn run_calibration_blocking(
         }
     });
 
-    let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
-        let (s, triggered) = synth.next_sample();
-        if let Some(idx) = triggered {
-            let _ = beat_tx.send(idx + 1);
-        }
-        if synth.is_finished() {
-            fin_clone.store(true, Ordering::Relaxed);
-        }
-        s
-    })?;
+    let (out_stream, _) = build_output_stream(
+        &out_dev,
+        preferred_buffer_frames,
+        Some(Arc::clone(&out_sync)),
+        move || {
+            let (s, triggered) = synth.next_sample();
+            if let Some(idx) = triggered {
+                let _ = beat_tx.send(idx + 1);
+            }
+            if synth.is_finished() {
+                fin_clone.store(true, Ordering::Relaxed);
+            }
+            s
+        },
+    )?;
 
     in_stream.play().map_err(|e| e.to_string())?;
     out_stream.play().map_err(|e| e.to_string())?;
@@ -562,11 +932,17 @@ pub fn run_calibration_blocking(
                 .to_string()
         })?;
 
-    let stream_offset_ms = compute_stream_start_offset_ms(
-        in_ts.lock().ok().and_then(|g| *g),
-        out_ts.lock().ok().and_then(|g| *g),
-    );
+    let stream_offset_ms = compute_stream_start_offset_ms(&in_sync, &out_sync).unwrap_or(0.0);
     let latency_ms = raw_latency_ms - stream_offset_ms;
+    build_and_store_diagnostics(
+        "tap_calibration",
+        &in_sync,
+        &out_sync,
+        stream_offset_ms,
+        latency_ms,
+        raw_latency_ms,
+        &last_diag,
+    );
     logger::log_info(&format!(
         "calibration: raw={raw_latency_ms:.2}ms, stream_offset={stream_offset_ms:.2}ms, residual={latency_ms:.2}ms, matched={matched_taps}"
     ));
@@ -584,6 +960,8 @@ pub fn run_loopback_calibration_blocking(
     input_name: Option<String>,
     output_name: Option<String>,
     channel_index: usize,
+    preferred_buffer_frames: Option<u32>,
+    last_diag: Arc<Mutex<Option<AudioStreamDiagnostics>>>,
     app: AppHandle,
 ) -> Result<LoopbackCalibrationResult, String> {
     let pulse_count = 8usize;
@@ -614,13 +992,19 @@ pub fn run_loopback_calibration_blocking(
     let in_dev = find_input_device(input_name.as_deref())?;
     let out_dev = find_output_device(output_name.as_deref())?;
 
-    let in_ts = Arc::new(Mutex::new(None));
-    let out_ts = Arc::new(Mutex::new(None));
+    let in_sync = Arc::new(Mutex::new(None));
+    let out_sync = Arc::new(Mutex::new(None));
 
     let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
-    let (in_stream, in_sr) = build_input_stream(&in_dev, channel_index, Some(Arc::clone(&in_ts)), move |mono| {
-        let _ = rec_tx.send(mono.to_vec());
-    })?;
+    let (in_stream, in_sr) = build_input_stream(
+        &in_dev,
+        channel_index,
+        preferred_buffer_frames,
+        Some(Arc::clone(&in_sync)),
+        move |mono| {
+            let _ = rec_tx.send(mono.to_vec());
+        },
+    )?;
 
     let out_sr = out_dev
         .default_output_config()
@@ -640,16 +1024,21 @@ pub fn run_loopback_calibration_blocking(
         }
     });
 
-    let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
-        let (s, triggered) = synth.next_sample();
-        if let Some(idx) = triggered {
-            let _ = beat_tx.send(idx + 1);
-        }
-        if synth.is_finished() {
-            fin_clone.store(true, Ordering::Relaxed);
-        }
-        s
-    })?;
+    let (out_stream, _) = build_output_stream(
+        &out_dev,
+        preferred_buffer_frames,
+        Some(Arc::clone(&out_sync)),
+        move || {
+            let (s, triggered) = synth.next_sample();
+            if let Some(idx) = triggered {
+                let _ = beat_tx.send(idx + 1);
+            }
+            if synth.is_finished() {
+                fin_clone.store(true, Ordering::Relaxed);
+            }
+            s
+        },
+    )?;
 
     in_stream.play().map_err(|e| e.to_string())?;
     out_stream.play().map_err(|e| e.to_string())?;
@@ -685,11 +1074,17 @@ pub fn run_loopback_calibration_blocking(
         ),
     })?;
 
-    let stream_offset_ms = compute_stream_start_offset_ms(
-        in_ts.lock().ok().and_then(|g| *g),
-        out_ts.lock().ok().and_then(|g| *g),
-    );
+    let stream_offset_ms = compute_stream_start_offset_ms(&in_sync, &out_sync).unwrap_or(0.0);
     let latency_ms = est.latency_ms - stream_offset_ms;
+    build_and_store_diagnostics(
+        "loopback_calibration",
+        &in_sync,
+        &out_sync,
+        stream_offset_ms,
+        latency_ms,
+        est.latency_ms,
+        &last_diag,
+    );
     logger::log_info(&format!(
         "loopback_calibration: raw={:.2}ms, stream_offset={stream_offset_ms:.2}ms, residual={latency_ms:.2}ms, jitter={:.2}ms, snr={:.1}dB, matched={}/{}",
         est.latency_ms, est.jitter_ms, est.snr_db, est.matched_pulses, est.total_pulses
@@ -705,16 +1100,19 @@ pub fn run_loopback_calibration_blocking(
 }
 
 /// Spawns the full training session on a dedicated audio thread, emitting live ticks and final report.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_training_session(
     plan: SessionPlan,
     input_name: Option<String>,
     output_name: Option<String>,
     channel_index: usize,
+    preferred_buffer_frames: Option<u32>,
     latency_offset_ms: f64,
     level_bits: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     db: Arc<Database>,
     last_audio: Arc<Mutex<Option<LastSessionAudio>>>,
+    last_diag: Arc<Mutex<Option<AudioStreamDiagnostics>>>,
     app: AppHandle,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -732,8 +1130,8 @@ pub fn spawn_training_session(
                 .sample_rate()
                 .0;
 
-            let in_ts = Arc::new(Mutex::new(None));
-            let out_ts = Arc::new(Mutex::new(None));
+            let in_sync = Arc::new(Mutex::new(None));
+            let out_sync = Arc::new(Mutex::new(None));
 
             let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
             let level_clone = Arc::clone(&level_bits);
@@ -741,7 +1139,8 @@ pub fn spawn_training_session(
             let (in_stream, in_sr) = build_input_stream(
                 &in_dev,
                 channel_index,
-                Some(Arc::clone(&in_ts)),
+                preferred_buffer_frames,
+                Some(Arc::clone(&in_sync)),
                 move |mono| {
                     let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                     let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
@@ -809,19 +1208,24 @@ pub fn spawn_training_session(
                 }
             });
 
-            let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
-                let (s, triggered) = synth.next_sample();
-                elapsed_clone.store(synth.current_sample, Ordering::Relaxed);
+            let (out_stream, _) = build_output_stream(
+                &out_dev,
+                preferred_buffer_frames,
+                Some(Arc::clone(&out_sync)),
+                move || {
+                    let (s, triggered) = synth.next_sample();
+                    elapsed_clone.store(synth.current_sample, Ordering::Relaxed);
 
-                if let Some(ev_idx) = triggered {
-                    let _ = tick_tx.send(ev_idx);
-                }
+                    if let Some(ev_idx) = triggered {
+                        let _ = tick_tx.send(ev_idx);
+                    }
 
-                if synth.is_finished() {
-                    fin_clone.store(true, Ordering::Relaxed);
-                }
-                s
-            })?;
+                    if synth.is_finished() {
+                        fin_clone.store(true, Ordering::Relaxed);
+                    }
+                    s
+                },
+            )?;
 
             in_stream.play().map_err(|e| e.to_string())?;
             out_stream.play().map_err(|e| e.to_string())?;
@@ -835,8 +1239,8 @@ pub fn spawn_training_session(
                 tick_thread,
                 finished,
                 elapsed_samples,
-                in_ts,
-                out_ts,
+                in_sync,
+                out_sync,
             ))
         })();
 
@@ -849,8 +1253,8 @@ pub fn spawn_training_session(
             tick_thread,
             finished,
             elapsed_samples,
-            in_ts,
-            out_ts,
+            in_sync,
+            out_sync,
         ) = match setup {
                 Ok(v) => {
                     let _ = ready_tx.send(Ok(()));
@@ -900,22 +1304,42 @@ pub fn spawn_training_session(
         };
 
         let mut stream_offset_resolved: Option<f64> = None;
+        let mut diag_logged = false;
 
         while !finished.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
             while let Ok(chunk) = rec_rx.try_recv() {
                 samples.extend_from_slice(&chunk);
             }
 
-            if stream_offset_resolved.is_none() {
-                let i_ts = in_ts.lock().ok().and_then(|g| *g);
-                let o_ts = out_ts.lock().ok().and_then(|g| *g);
-                if i_ts.is_some() && o_ts.is_some() {
-                    let off = compute_stream_start_offset_ms(i_ts, o_ts);
-                    logger::log_info(&format!(
-                        "training_session: stream_offset={off:.2}ms, effective_latency={:.2}ms",
-                        latency_offset_ms + off
-                    ));
-                    stream_offset_resolved = Some(off);
+            if !diag_logged {
+                let in_cbs = in_sync
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
+                    .unwrap_or(0);
+                let out_cbs = out_sync
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
+                    .unwrap_or(0);
+                if in_cbs >= 3 && out_cbs >= 2 {
+                    if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
+                        stream_offset_resolved = Some(off);
+                        diag_logged = true;
+                        build_and_store_diagnostics(
+                            "training_session",
+                            &in_sync,
+                            &out_sync,
+                            off,
+                            latency_offset_ms,
+                            latency_offset_ms + off,
+                            &last_diag,
+                        );
+                    }
+                } else if stream_offset_resolved.is_none() {
+                    if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
+                        stream_offset_resolved = Some(off);
+                    }
                 }
             }
             let effective_latency_ms = latency_offset_ms + stream_offset_resolved.unwrap_or(0.0);
@@ -1022,13 +1446,21 @@ pub fn spawn_training_session(
             None
         };
 
-        let effective_latency_ms = latency_offset_ms
-            + stream_offset_resolved.unwrap_or_else(|| {
-                compute_stream_start_offset_ms(
-                    in_ts.lock().ok().and_then(|g| *g),
-                    out_ts.lock().ok().and_then(|g| *g),
-                )
-            });
+        let final_stream_offset = stream_offset_resolved
+            .or_else(|| compute_stream_start_offset_ms(&in_sync, &out_sync))
+            .unwrap_or(0.0);
+        let effective_latency_ms = latency_offset_ms + final_stream_offset;
+        if !diag_logged {
+            build_and_store_diagnostics(
+                "training_session",
+                &in_sync,
+                &out_sync,
+                final_stream_offset,
+                latency_offset_ms,
+                effective_latency_ms,
+                &last_diag,
+            );
+        }
 
         // Stop click output first, then wait for the audio tail of the last click to arrive on input
         drop(out_stream);
@@ -1084,12 +1516,14 @@ pub fn spawn_live_session(
     input_name: Option<String>,
     output_name: Option<String>,
     channel_index: usize,
+    preferred_buffer_frames: Option<u32>,
     latency_offset_ms: f64,
     level_bits: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     live_bpm: Arc<AtomicU16>,
     db: Arc<Database>,
     last_audio: Arc<Mutex<Option<LastSessionAudio>>>,
+    last_diag: Arc<Mutex<Option<AudioStreamDiagnostics>>>,
     app: AppHandle,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -1129,8 +1563,8 @@ pub fn spawn_live_session(
                 .sample_rate()
                 .0;
 
-            let in_ts = Arc::new(Mutex::new(None));
-            let out_ts = Arc::new(Mutex::new(None));
+            let in_sync = Arc::new(Mutex::new(None));
+            let out_sync = Arc::new(Mutex::new(None));
 
             let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
             let level_clone = Arc::clone(&level_bits);
@@ -1138,7 +1572,8 @@ pub fn spawn_live_session(
             let (in_stream, in_sr) = build_input_stream(
                 &in_dev,
                 channel_index,
-                Some(Arc::clone(&in_ts)),
+                preferred_buffer_frames,
+                Some(Arc::clone(&in_sync)),
                 move |mono| {
                     let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                     let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
@@ -1166,25 +1601,30 @@ pub fn spawn_live_session(
             let (click_tx, click_rx) = mpsc::channel::<ClickEvent>();
             let bpm_atomic_out = Arc::clone(&live_bpm);
 
-            let (out_stream, _) = build_output_stream(&out_dev, Some(Arc::clone(&out_ts)), move || {
-                let desired = bpm_atomic_out.load(Ordering::Relaxed);
-                if desired >= 30 && desired <= 300 {
-                    metro.set_pending_bpm(desired);
-                }
-                let (s, ev) = metro.next_sample();
-                if let Some(c) = ev {
-                    let _ = click_tx.send(c);
-                }
-                s
-            })?;
+            let (out_stream, _) = build_output_stream(
+                &out_dev,
+                preferred_buffer_frames,
+                Some(Arc::clone(&out_sync)),
+                move || {
+                    let desired = bpm_atomic_out.load(Ordering::Relaxed);
+                    if desired >= 30 && desired <= 300 {
+                        metro.set_pending_bpm(desired);
+                    }
+                    let (s, ev) = metro.next_sample();
+                    if let Some(c) = ev {
+                        let _ = click_tx.send(c);
+                    }
+                    s
+                },
+            )?;
 
             in_stream.play().map_err(|e| e.to_string())?;
             out_stream.play().map_err(|e| e.to_string())?;
 
-            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx, in_ts, out_ts))
+            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx, in_sync, out_sync))
         })();
 
-        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx, in_ts, out_ts) = match setup {
+        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx, in_sync, out_sync) = match setup {
             Ok(v) => {
                 let _ = ready_tx.send(Ok(()));
                 v
@@ -1242,22 +1682,42 @@ pub fn spawn_live_session(
 
         let mut last_adaptive_status: Option<String> = None;
         let mut stream_offset_resolved: Option<f64> = None;
+        let mut diag_logged = false;
 
         while !stop_flag.load(Ordering::Relaxed) {
             while let Ok(chunk) = rec_rx.try_recv() {
                 samples.extend_from_slice(&chunk);
             }
 
-            if stream_offset_resolved.is_none() {
-                let i_ts = in_ts.lock().ok().and_then(|g| *g);
-                let o_ts = out_ts.lock().ok().and_then(|g| *g);
-                if i_ts.is_some() && o_ts.is_some() {
-                    let off = compute_stream_start_offset_ms(i_ts, o_ts);
-                    logger::log_info(&format!(
-                        "live_session: stream_offset={off:.2}ms, effective_latency={:.2}ms",
-                        latency_offset_ms + off
-                    ));
-                    stream_offset_resolved = Some(off);
+            if !diag_logged {
+                let in_cbs = in_sync
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
+                    .unwrap_or(0);
+                let out_cbs = out_sync
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
+                    .unwrap_or(0);
+                if in_cbs >= 3 && out_cbs >= 2 {
+                    if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
+                        stream_offset_resolved = Some(off);
+                        diag_logged = true;
+                        build_and_store_diagnostics(
+                            "live_session",
+                            &in_sync,
+                            &out_sync,
+                            off,
+                            latency_offset_ms,
+                            latency_offset_ms + off,
+                            &last_diag,
+                        );
+                    }
+                } else if stream_offset_resolved.is_none() {
+                    if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
+                        stream_offset_resolved = Some(off);
+                    }
                 }
             }
             let effective_latency_ms = latency_offset_ms + stream_offset_resolved.unwrap_or(0.0);
@@ -1466,13 +1926,21 @@ pub fn spawn_live_session(
             thread::sleep(Duration::from_millis(20));
         }
 
-        let effective_latency_ms = latency_offset_ms
-            + stream_offset_resolved.unwrap_or_else(|| {
-                compute_stream_start_offset_ms(
-                    in_ts.lock().ok().and_then(|g| *g),
-                    out_ts.lock().ok().and_then(|g| *g),
-                )
-            });
+        let final_stream_offset = stream_offset_resolved
+            .or_else(|| compute_stream_start_offset_ms(&in_sync, &out_sync))
+            .unwrap_or(0.0);
+        let effective_latency_ms = latency_offset_ms + final_stream_offset;
+        if !diag_logged {
+            build_and_store_diagnostics(
+                "training_session",
+                &in_sync,
+                &out_sync,
+                final_stream_offset,
+                latency_offset_ms,
+                effective_latency_ms,
+                &last_diag,
+            );
+        }
 
         // Stop click output first so no extra click fires while we wait for the input audio tail
         drop(out_stream);
@@ -1717,7 +2185,7 @@ pub fn spawn_beat_snippet(
             let mut cursor = 0usize;
             let len = mixed.len();
 
-            let (stream, _) = build_output_stream(&dev, None, move || {
+            let (stream, _) = build_output_stream(&dev, None, None, move || {
                 if cursor < len {
                     let v = mixed[cursor];
                     cursor += 1;
@@ -1786,7 +2254,7 @@ pub fn spawn_timbre_preview(
             let finished = Arc::new(AtomicBool::new(false));
             let fin_clone = Arc::clone(&finished);
 
-            let (stream, _) = build_output_stream(&dev, None, move || {
+            let (stream, _) = build_output_stream(&dev, None, None, move || {
                 let (s, _) = synth.next_sample();
                 if synth.is_finished() {
                     fin_clone.store(true, Ordering::Relaxed);
@@ -1816,4 +2284,222 @@ pub fn spawn_timbre_preview(
     ready_rx
         .recv()
         .map_err(|_| "Поток превью тембра завершился неожиданно".to_string())?
+}
+
+/// Runs a continuous "tuner-style" live latency calibration loop: plays a steady click
+/// and scores every hit in real time using the live `tuner_latency_bits` slider value
+/// without restarting the audio streams.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_tuner_calibration(
+    input_name: Option<String>,
+    output_name: Option<String>,
+    channel_index: usize,
+    preferred_buffer_frames: Option<u32>,
+    bpm: u16,
+    timbre: ClickTimbre,
+    noise_floor_db: f32,
+    detector_sensitivity: f32,
+    tuner_latency_bits: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+    last_diag: Arc<Mutex<Option<AudioStreamDiagnostics>>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+    thread::spawn(move || {
+        let safe_bpm = bpm.clamp(60, 160);
+        let setup = (|| {
+            let in_dev = find_input_device(input_name.as_deref())?;
+            let out_dev = find_output_device(output_name.as_deref())?;
+
+            let out_sr = out_dev
+                .default_output_config()
+                .map_err(|e| e.to_string())?
+                .sample_rate()
+                .0;
+
+            let in_sync = Arc::new(Mutex::new(None));
+            let out_sync = Arc::new(Mutex::new(None));
+
+            let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
+            let (in_stream, in_sr) = build_input_stream(
+                &in_dev,
+                channel_index,
+                preferred_buffer_frames,
+                Some(Arc::clone(&in_sync)),
+                move |mono| {
+                    let _ = rec_tx.send(mono.to_vec());
+                },
+            )?;
+
+            let mut metro = LiveMetronome::new(
+                out_sr,
+                safe_bpm,
+                4,
+                vec![0, 1, 2, 3],
+                GapClickMode::Off,
+                Subdivision::Quarter,
+                timbre,
+                0,
+            );
+
+            let (click_tx, click_rx) = mpsc::channel::<ClickEvent>();
+            let (out_stream, _) = build_output_stream(
+                &out_dev,
+                preferred_buffer_frames,
+                Some(Arc::clone(&out_sync)),
+                move || {
+                    let (s, ev) = metro.next_sample();
+                    if let Some(c) = ev {
+                        let _ = click_tx.send(c);
+                    }
+                    s
+                },
+            )?;
+
+            in_stream.play().map_err(|e| e.to_string())?;
+            out_stream.play().map_err(|e| e.to_string())?;
+
+            Ok((in_stream, out_stream, in_sr, rec_rx, click_rx, in_sync, out_sync))
+        })();
+
+        let (in_stream, out_stream, in_sr, rec_rx, click_rx, in_sync, out_sync) = match setup {
+            Ok(v) => {
+                let _ = ready_tx.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
+
+        let mut samples = Vec::<f32>::with_capacity((in_sr as usize) * 30);
+        let mut pending_eval: VecDeque<(usize, ClickEvent)> = VecDeque::new();
+        let mut rolling_raw: VecDeque<f64> = VecDeque::with_capacity(8);
+        let mut beat_counter: usize = 0;
+
+        let det_cfg = TransientDetectorConfig {
+            noise_floor_db: noise_floor_db.clamp(-72.0, -18.0),
+            threshold_multiplier: detector_sensitivity.clamp(1.1, 4.0),
+            min_ioi_ms: 25.0,
+            decay_mask_scale: 0.32,
+            ..TransientDetectorConfig::default()
+        };
+
+        let mut stream_offset_resolved: Option<f64> = None;
+        let mut diag_logged = false;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            while let Ok(chunk) = rec_rx.try_recv() {
+                samples.extend_from_slice(&chunk);
+            }
+
+            let slider_ms = f64::from_bits(tuner_latency_bits.load(Ordering::Relaxed));
+
+            if !diag_logged {
+                let in_cbs = in_sync
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
+                    .unwrap_or(0);
+                let out_cbs = out_sync
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
+                    .unwrap_or(0);
+                if in_cbs >= 3 && out_cbs >= 2 {
+                    if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
+                        stream_offset_resolved = Some(off);
+                        diag_logged = true;
+                        build_and_store_diagnostics(
+                            "tuner_calibration",
+                            &in_sync,
+                            &out_sync,
+                            off,
+                            slider_ms,
+                            slider_ms + off,
+                            &last_diag,
+                        );
+                    }
+                } else if stream_offset_resolved.is_none() {
+                    if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
+                        stream_offset_resolved = Some(off);
+                    }
+                }
+            }
+
+            let stream_off = stream_offset_resolved.unwrap_or(0.0);
+            let effective_latency_ms = slider_ms + stream_off;
+
+            while let Ok(ev) = click_rx.try_recv() {
+                beat_counter += 1;
+                let _ = app.emit("calibration:beat", beat_counter);
+                pending_eval.push_back((beat_counter, ev));
+            }
+
+            let audio_ms = (samples.len() as f64) * 1000.0 / (in_sr.max(1) as f64);
+            while let Some((_, front)) = pending_eval.front() {
+                let needed_ms = front.time_ms + effective_latency_ms + 140.0;
+                if audio_ms < needed_ms {
+                    break;
+                }
+                let (b_num, click) = pending_eval.pop_front().unwrap();
+                let res = score_live_beat(
+                    &samples,
+                    in_sr,
+                    &click,
+                    4,
+                    effective_latency_ms,
+                    2.0,
+                    det_cfg,
+                );
+
+                let raw_delta_ms = res.delta_ms.map(|d| d + slider_ms);
+                if let Some(raw) = raw_delta_ms {
+                    if rolling_raw.len() >= 8 {
+                        rolling_raw.pop_front();
+                    }
+                    rolling_raw.push_back(raw);
+                }
+
+                let matched_count = rolling_raw.len();
+                let (rolling_mean_ms, jitter_ms) = if matched_count > 0 {
+                    let mean_raw = rolling_raw.iter().sum::<f64>() / (matched_count as f64);
+                    let var = rolling_raw
+                        .iter()
+                        .map(|x| (x - mean_raw).powi(2))
+                        .sum::<f64>()
+                        / (matched_count as f64);
+                    (
+                        Some(((mean_raw - slider_ms) * 10.0).round() / 10.0),
+                        Some((var.sqrt() * 100.0).round() / 100.0),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                let payload = TunerHitPayload {
+                    beat_num: b_num,
+                    delta_ms: res.delta_ms.map(|d| (d * 10.0).round() / 10.0),
+                    raw_delta_ms: raw_delta_ms.map(|d| (d * 10.0).round() / 10.0),
+                    rolling_mean_ms,
+                    jitter_ms,
+                    matched_count,
+                    is_missed: res.is_missed,
+                    current_latency_ms: (slider_ms * 10.0).round() / 10.0,
+                };
+                let _ = app.emit("calibration:tuner-hit", payload);
+            }
+
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        drop(out_stream);
+        drop(in_stream);
+    });
+
+    ready_rx
+        .recv()
+        .map_err(|_| "Поток тюнера калибровки завершился неожиданно".to_string())?
 }

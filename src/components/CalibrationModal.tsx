@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { CalibrationResult, LoopbackCalibrationResult } from "../types";
+import {
+  AudioStreamDiagnostics,
+  CalibrationResult,
+  ClickTimbre,
+  LoopbackCalibrationResult,
+  TunerHitPayload,
+} from "../types";
 
 interface CalibrationPreset {
   id: string;
@@ -33,12 +39,16 @@ interface CalibrationModalProps {
   inputDevice: string;
   outputDevice: string;
   channelIndex: number;
+  bufferSizeFrames: number | null;
+  clickTimbre: ClickTimbre;
+  noiseFloorDb: number;
+  detectorSensitivity: number;
   currentLatencyMs: number;
   onSave: (latencyMs: number) => void;
   onClose: () => void;
 }
 
-type CalibrationMode = "loopback" | "tap";
+type CalibrationMode = "loopback" | "tuner" | "tap";
 
 const clampLatency = (v: number) => Math.round(Math.max(-50, Math.min(200, v)) * 10) / 10;
 
@@ -46,6 +56,10 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
   inputDevice,
   outputDevice,
   channelIndex,
+  bufferSizeFrames,
+  clickTimbre,
+  noiseFloorDb,
+  detectorSensitivity,
   currentLatencyMs,
   onSave,
   onClose,
@@ -60,10 +74,45 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
   const [presetName, setPresetName] = useState("");
 
   const [running, setRunning] = useState(false);
+  const [tunerRunning, setTunerRunning] = useState(false);
+  const [tunerBpm, setTunerBpm] = useState<number>(100);
+  const [tunerHit, setTunerHit] = useState<TunerHitPayload | null>(null);
+  const [audioDiag, setAudioDiag] = useState<AudioStreamDiagnostics | null>(null);
   const [beatNum, setBeatNum] = useState<number>(0);
   const [info, setInfo] = useState<string | null>(null);
   const [loopbackStats, setLoopbackStats] = useState<LoopbackCalibrationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const refreshDiag = () => {
+    invoke<AudioStreamDiagnostics | null>("get_audio_diagnostics")
+      .then(setAudioDiag)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshDiag();
+    return () => {
+      invoke("stop_tuner_calibration").catch(() => {});
+    };
+  }, []);
+
+  // Push live slider updates to the running tuner without restarting audio streams
+  useEffect(() => {
+    if (!tunerRunning) return;
+    invoke("set_tuner_latency", { latencyMs: latency }).catch(() => {});
+  }, [latency, tunerRunning]);
+
+  useEffect(() => {
+    const unlistenHit = listen<TunerHitPayload>("calibration:tuner-hit", (ev) => {
+      setTunerHit(ev.payload);
+      if (ev.payload.beatNum === 2 || ev.payload.beatNum === 4) {
+        refreshDiag();
+      }
+    });
+    return () => {
+      unlistenHit.then((u) => u());
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -100,7 +149,44 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
     }
   };
 
+  const stopTuner = async () => {
+    if (!tunerRunning) return;
+    setTunerRunning(false);
+    setBeatNum(0);
+    await invoke("stop_tuner_calibration").catch(() => {});
+    refreshDiag();
+  };
+
+  const handleToggleTuner = async () => {
+    if (tunerRunning) {
+      await stopTuner();
+      return;
+    }
+    setError(null);
+    setInfo(null);
+    setLoopbackStats(null);
+    setTunerHit(null);
+    setBeatNum(0);
+    try {
+      await invoke("start_tuner_calibration", {
+        inputDevice: inputDevice || null,
+        outputDevice: outputDevice || null,
+        channelIndex,
+        bufferSizeFrames,
+        initialLatencyMs: latency,
+        bpm: tunerBpm,
+        clickTimbre,
+        noiseFloorDb,
+        detectorSensitivity,
+      });
+      setTunerRunning(true);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
   const handleLoopbackCalibrate = async () => {
+    await stopTuner();
     setRunning(true);
     setError(null);
     setInfo(null);
@@ -111,6 +197,7 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
         inputDevice,
         outputDevice,
         channelIndex,
+        bufferSizeFrames,
       });
       const val = clampLatency(res.latencyMs);
       setLatency(val);
@@ -122,10 +209,12 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
     } finally {
       setRunning(false);
       setBeatNum(0);
+      refreshDiag();
     }
   };
 
   const handleTapCalibrate = async () => {
+    await stopTuner();
     setRunning(true);
     setError(null);
     setInfo(null);
@@ -136,6 +225,7 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
         inputDevice,
         outputDevice,
         channelIndex,
+        bufferSizeFrames,
       });
       const val = clampLatency(res.latencyMs);
       setLatency(val);
@@ -148,12 +238,16 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
     } finally {
       setRunning(false);
       setBeatNum(0);
+      refreshDiag();
     }
   };
 
   const persistLatency = async (val: number, closeAfter = false) => {
     const safe = clampLatency(val);
     try {
+      if (closeAfter) {
+        await stopTuner();
+      }
       await invoke("set_calibration", {
         inputDevice,
         outputDevice,
@@ -165,6 +259,12 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
     } catch (e) {
       setError(String(e));
     }
+  };
+
+  const handleClose = async () => {
+    if (running) return;
+    await stopTuner();
+    onClose();
   };
 
   const handleApplyPreset = async (preset: CalibrationPreset) => {
@@ -204,11 +304,11 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={() => !running && onClose()}>
+    <div className="modal-backdrop" onClick={() => !running && handleClose()}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div className="row-between">
           <h3 style={{ fontSize: 16 }}>Калибровка задержки</h3>
-          <button className="btn btn-secondary" onClick={onClose} disabled={running}>
+          <button className="btn btn-secondary" onClick={handleClose} disabled={running}>
             Закрыть
           </button>
         </div>
@@ -325,6 +425,7 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
             style={{ fontSize: 12.5, padding: "6px 12px" }}
             disabled={running}
             onClick={() => {
+              stopTuner();
               setMode("loopback");
               setError(null);
               setInfo(null);
@@ -334,10 +435,24 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
           </button>
           <button
             type="button"
+            className={`pill ${mode === "tuner" ? "active" : ""}`}
+            style={{ fontSize: 12.5, padding: "6px 12px" }}
+            disabled={running}
+            onClick={() => {
+              setMode("tuner");
+              setError(null);
+              setInfo(null);
+            }}
+          >
+            Тюнер (на ходу)
+          </button>
+          <button
+            type="button"
             className={`pill ${mode === "tap" ? "active" : ""}`}
             style={{ fontSize: 12.5, padding: "6px 12px" }}
             disabled={running}
             onClick={() => {
+              stopTuner();
               setMode("tap");
               setError(null);
               setInfo(null);
@@ -381,6 +496,187 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
                 : "Запустить аппаратную калибровку (3 сек)"}
             </button>
           </>
+        ) : mode === "tuner" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <p style={{ fontSize: 12.5, color: "var(--muted)", lineHeight: 1.45, margin: 0 }}>
+              Непрерывный клик с живой шкалой как в тюнере: подключи loopback или постучи в клик и
+              двигай ползунок ниже прямо на ходу, пока стрелка не встанет в{" "}
+              <strong style={{ color: "var(--text)" }}>0.0 мс</strong>.
+            </p>
+
+            <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className={`btn ${tunerRunning ? "btn-danger" : "btn-primary"}`}
+                  style={{ padding: "7px 14px", fontSize: 13 }}
+                  onClick={handleToggleTuner}
+                >
+                  {tunerRunning ? "Остановить тюнер" : "Запустить тюнер"}
+                </button>
+                {tunerRunning &&
+                  tunerHit?.rollingMeanMs !== null &&
+                  tunerHit?.rollingMeanMs !== undefined && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "7px 12px", fontSize: 12.5 }}
+                      onClick={() => {
+                        const target = clampLatency(latency + (tunerHit.rollingMeanMs ?? 0));
+                        setLatency(target);
+                      }}
+                    >
+                      Подстроить в 0
+                    </button>
+                  )}
+              </div>
+
+              <div className="pill-group" style={{ gap: 4 }}>
+                {[80, 100, 120].map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    className={`pill ${tunerBpm === b ? "active" : ""}`}
+                    style={{ padding: "4px 9px", fontSize: 11.5 }}
+                    disabled={tunerRunning}
+                    onClick={() => setTunerBpm(b)}
+                  >
+                    {b} BPM
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Live Tuner Scale (-30ms .. 0 .. +30ms) */}
+            {(() => {
+              const span = 30;
+              const delta = tunerHit && !tunerHit.isMissed ? tunerHit.deltaMs : null;
+              const mean = tunerHit?.rollingMeanMs ?? null;
+              const toPct = (v: number) => ((Math.max(-span, Math.min(span, v)) + span) / (span * 2)) * 100;
+              const inZero = delta !== null && Math.abs(delta) <= 2.0;
+              const deltaColor =
+                delta === null
+                  ? "var(--muted)"
+                  : Math.abs(delta) <= 2.0
+                  ? "#22c55e"
+                  : Math.abs(delta) <= 8.0
+                  ? "#fbbf24"
+                  : "#f43f5e";
+
+              return (
+                <div
+                  style={{
+                    background: "var(--surface-2)",
+                    border: `1px solid ${inZero ? "rgba(34, 197, 94, 0.5)" : "var(--border)"}`,
+                    borderRadius: 10,
+                    padding: "12px 14px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div className="row-between" style={{ alignItems: "baseline" }}>
+                    <div className="mono" style={{ fontSize: 22, fontWeight: 700, color: deltaColor }}>
+                      {!tunerRunning
+                        ? "—"
+                        : delta === null
+                        ? "Жду удар..."
+                        : `${delta > 0 ? "+" : ""}${delta.toFixed(1)} мс`}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                      {tunerRunning
+                        ? mean !== null
+                          ? `ср. ${mean > 0 ? "+" : ""}${mean.toFixed(1)} мс${
+                              tunerHit?.jitterMs !== null && tunerHit?.jitterMs !== undefined
+                                ? ` · ±${tunerHit.jitterMs.toFixed(2)} мс`
+                                : ""
+                            } (${tunerHit?.matchedCount ?? 0})`
+                          : `Клик #${beatNum}`
+                        : 'Нажми "Запустить тюнер"'}
+                    </div>
+                  </div>
+
+                  {/* Horizontal tuner gauge */}
+                  <div
+                    style={{
+                      position: "relative",
+                      height: 24,
+                      background: "var(--bg)",
+                      borderRadius: 8,
+                      border: "1px solid var(--border)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    {/* ±2ms sweet spot */}
+                    <div
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        bottom: 0,
+                        left: `${toPct(-2)}%`,
+                        width: `${toPct(2) - toPct(-2)}%`,
+                        background: "rgba(34, 197, 94, 0.22)",
+                      }}
+                    />
+                    {/* Center 0ms line */}
+                    <div
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        bottom: 0,
+                        left: "50%",
+                        width: 2,
+                        transform: "translateX(-1px)",
+                        background: "rgba(34, 197, 94, 0.8)",
+                      }}
+                    />
+                    {/* Rolling mean ghost marker */}
+                    {tunerRunning && mean !== null && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: 3,
+                          bottom: 3,
+                          left: `${toPct(mean)}%`,
+                          width: 3,
+                          transform: "translateX(-1.5px)",
+                          borderRadius: 2,
+                          background: "rgba(56, 189, 248, 0.9)",
+                        }}
+                        title={`Среднее: ${mean > 0 ? "+" : ""}${mean.toFixed(1)} мс`}
+                      />
+                    )}
+                    {/* Current hit needle */}
+                    {tunerRunning && delta !== null && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: "50%",
+                          left: `${toPct(delta)}%`,
+                          width: 12,
+                          height: 12,
+                          borderRadius: "50%",
+                          transform: "translate(-50%, -50%)",
+                          background: deltaColor,
+                          boxShadow: `0 0 8px ${deltaColor}`,
+                          transition: "left 80ms ease-out",
+                        }}
+                      />
+                    )}
+                  </div>
+
+                  <div
+                    className="row-between mono"
+                    style={{ fontSize: 10.5, color: "var(--muted)" }}
+                  >
+                    <span>−30 мс (рано)</span>
+                    <span style={{ color: "#22c55e" }}>0 мс</span>
+                    <span>+30 мс (поздно)</span>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
         ) : (
           <>
             <p style={{ fontSize: 13, color: "var(--muted)", lineHeight: 1.5, margin: 0 }}>
@@ -454,7 +750,16 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
               <button
                 type="button"
                 className="btn btn-secondary"
-                style={{ padding: "3px 8px", fontSize: 12 }}
+                style={{ padding: "3px 7px", fontSize: 11.5 }}
+                disabled={running}
+                onClick={() => setLatency((v) => clampLatency(v - 1.0))}
+              >
+                −1
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "3px 7px", fontSize: 11.5 }}
                 disabled={running}
                 onClick={() => setLatency((v) => clampLatency(v - 0.1))}
               >
@@ -514,11 +819,20 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
               <button
                 type="button"
                 className="btn btn-secondary"
-                style={{ padding: "3px 8px", fontSize: 12 }}
+                style={{ padding: "3px 7px", fontSize: 11.5 }}
                 disabled={running}
                 onClick={() => setLatency((v) => clampLatency(v + 0.1))}
               >
                 +0.1
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: "3px 7px", fontSize: 11.5 }}
+                disabled={running}
+                onClick={() => setLatency((v) => clampLatency(v + 1.0))}
+              >
+                +1
               </button>
             </div>
           </div>
@@ -532,6 +846,28 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
             disabled={running}
           />
         </div>
+
+        {audioDiag && (
+          <div
+            className="mono"
+            style={{
+              fontSize: 11,
+              color: "var(--muted)",
+              background: "var(--surface-2)",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              padding: "6px 10px",
+              lineHeight: 1.45,
+            }}
+          >
+            IN: {audioDiag.input.steadyChunkFrames} фр ({audioDiag.input.steadyBufferMs.toFixed(1)}{" "}
+            мс, 1-й: {audioDiag.input.firstChunkFrames}) · OUT: {audioDiag.output.steadyChunkFrames}{" "}
+            фр ({audioDiag.output.steadyBufferMs.toFixed(1)} мс, 1-й:{" "}
+            {audioDiag.output.firstChunkFrames}) · sync:{" "}
+            {audioDiag.streamOffsetMs >= 0 ? "+" : ""}
+            {audioDiag.streamOffsetMs.toFixed(2)} мс
+          </div>
+        )}
 
         <button
           className="btn btn-secondary"

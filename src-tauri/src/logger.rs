@@ -53,6 +53,10 @@ pub fn log_info(msg: &str) {
     write_line("INFO", msg);
 }
 
+pub fn log_warn(msg: &str) {
+    write_line("WARN", msg);
+}
+
 pub fn log_error(msg: &str) {
     write_line("ERROR", msg);
 }

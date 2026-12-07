@@ -242,6 +242,45 @@ export interface LoopbackCalibrationResult {
   snrDb: number;
 }
 
+export interface TunerHitPayload {
+  beatNum: number;
+  deltaMs: number | null;
+  rawDeltaMs: number | null;
+  rollingMeanMs: number | null;
+  jitterMs: number | null;
+  matchedCount: number;
+  isMissed: boolean;
+  currentLatencyMs: number;
+}
+
+export interface StreamEndpointDiag {
+  deviceName: string;
+  sampleRate: number;
+  channels: number;
+  sampleFormat: string;
+  requestedBufferFrames: number | null;
+  fallbackToDefault: boolean;
+  firstChunkFrames: number;
+  steadyChunkFrames: number;
+  minChunkFrames: number;
+  maxChunkFrames: number;
+  steadyBufferMs: number;
+  callbacksObserved: number;
+}
+
+export interface AudioStreamDiagnostics {
+  hostName: string;
+  context: string;
+  recordedAt: string;
+  input: StreamEndpointDiag;
+  output: StreamEndpointDiag;
+  streamOffsetMs: number;
+  cpalPlaybackDeltaMs: number | null;
+  inputCaptureLagMs: number | null;
+  appliedLatencyMs: number;
+  effectiveLatencyMs: number;
+}
+
 export interface UpdateInfo {
   currentVersion: string;
   latestVersion: string;

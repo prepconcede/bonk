@@ -16,6 +16,7 @@ interface HistoryViewProps {
   onToggleOnlyDownbeats: (next: boolean) => void;
   onOpen: (id: number) => void;
   onDelete: (id: number) => void;
+  onClearAll: () => void;
   onTrainWeakSpot: (weak: WeakSpotRecommendation) => void;
 }
 
@@ -130,9 +131,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   onToggleOnlyDownbeats,
   onOpen,
   onDelete,
+  onClearAll,
   onTrainWeakSpot,
 }) => {
   const [activeTab, setActiveTab] = useState<HistoryTab>("all");
+  const [confirmClear, setConfirmClear] = useState(false);
 
   if (sessions.length === 0) {
     return (
@@ -383,25 +386,63 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           <div className="card-title" style={{ marginBottom: 0 }}>
             История тренировок (SQLite)
           </div>
-          <div className="pill-group" style={{ gap: 6 }}>
-            {(
-              [
-                { id: "all", label: `Все (${sessions.length})` },
-                { id: "exam", label: `Экзамен (${examCount})` },
-                { id: "practice", label: `Практика (${practiceCount})` },
-                { id: "adaptive", label: `Адаптивный (${adaptiveCount})` },
-              ] as { id: HistoryTab; label: string }[]
-            ).map((tab) => (
+          <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="pill-group" style={{ gap: 6 }}>
+              {(
+                [
+                  { id: "all", label: `Все (${sessions.length})` },
+                  { id: "exam", label: `Экзамен (${examCount})` },
+                  { id: "practice", label: `Практика (${practiceCount})` },
+                  { id: "adaptive", label: `Адаптивный (${adaptiveCount})` },
+                ] as { id: HistoryTab; label: string }[]
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`pill ${activeTab === tab.id ? "active" : ""}`}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {!confirmClear ? (
               <button
-                key={tab.id}
                 type="button"
-                className={`pill ${activeTab === tab.id ? "active" : ""}`}
-                style={{ padding: "4px 10px", fontSize: 12 }}
-                onClick={() => setActiveTab(tab.id)}
+                className="btn btn-secondary"
+                style={{ padding: "4px 10px", fontSize: 12, color: "#fca5a5" }}
+                onClick={() => setConfirmClear(true)}
               >
-                {tab.label}
+                Очистить историю
               </button>
-            ))}
+            ) : (
+              <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                <span style={{ fontSize: 12, color: "#fca5a5" }}>
+                  Удалить все {sessions.length}?
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => {
+                    setConfirmClear(false);
+                    onClearAll();
+                  }}
+                >
+                  Да, очистить
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: "4px 9px", fontSize: 12 }}
+                  onClick={() => setConfirmClear(false)}
+                >
+                  Отмена
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

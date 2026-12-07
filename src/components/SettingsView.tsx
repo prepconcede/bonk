@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AudioDevicesInfo, ClickTimbre, SessionConfig, UpdateInfo } from "../types";
+import {
+  AudioDevicesInfo,
+  AudioStreamDiagnostics,
+  ClickTimbre,
+  SessionConfig,
+  UpdateInfo,
+} from "../types";
 import { ReminderSettings } from "./TrophiesView";
 
 const TIMBRE_OPTIONS: { value: ClickTimbre; label: string; tip: string }[] = [
@@ -22,6 +28,7 @@ interface SettingsViewProps {
   selectedInput: string;
   selectedOutput: string;
   channelIndex: number;
+  bufferSizeFrames: number | null;
   latencyMs: number;
   isCalibrated: boolean;
   inputLevel: number;
@@ -29,6 +36,7 @@ interface SettingsViewProps {
   onSelectInput: (name: string) => void;
   onSelectOutput: (name: string) => void;
   onSelectChannel: (ch: number) => void;
+  onSelectBufferSize: (frames: number | null) => void;
   onRefreshDevices: () => void;
   onOpenCalibration: () => void;
   onPreviewTimbre: (timbre: ClickTimbre) => void;
@@ -48,6 +56,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   selectedInput,
   selectedOutput,
   channelIndex,
+  bufferSizeFrames,
   latencyMs,
   isCalibrated,
   inputLevel,
@@ -55,6 +64,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSelectInput,
   onSelectOutput,
   onSelectChannel,
+  onSelectBufferSize,
   onRefreshDevices,
   onOpenCalibration,
   onPreviewTimbre,
@@ -68,6 +78,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [testSent, setTestSent] = useState(false);
   const [logInfo, setLogInfo] = useState<LogInfo | null>(null);
+  const [audioDiag, setAudioDiag] = useState<AudioStreamDiagnostics | null>(null);
   const [copiedLog, setCopiedLog] = useState(false);
 
   const currentInputInfo = devices?.inputs.find((d) => d.name === selectedInput);
@@ -77,6 +88,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const refreshLogs = () => {
     invoke<LogInfo>("get_log_info")
       .then(setLogInfo)
+      .catch(() => {});
+    invoke<AudioStreamDiagnostics | null>("get_audio_diagnostics")
+      .then(setAudioDiag)
       .catch(() => {});
   };
 
@@ -150,6 +164,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div className="field">
+            <label>Размер буфера аудио (вход / выход)</label>
+            <select
+              value={bufferSizeFrames === null ? "auto" : String(bufferSizeFrames)}
+              onChange={(e) =>
+                onSelectBufferSize(e.target.value === "auto" ? null : Number(e.target.value))
+              }
+            >
+              <option value="auto">Авто (по умолчанию драйвера)</option>
+              <option value="128">128 фреймов (мин. задержка)</option>
+              <option value="256">256 фреймов (~5.3 мс @ 48 кГц)</option>
+              <option value="512">512 фреймов (~10.7 мс @ 48 кГц)</option>
+              <option value="1024">1024 фрейма (~21.3 мс @ 48 кГц)</option>
+            </select>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>
+              Если драйвер не поддерживает фиксированный буфер, Bonk автоматически откатится на
+              режим драйвера.
+            </div>
           </div>
 
           <div className="field">
@@ -427,6 +461,114 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         </div>
+
+        {audioDiag ? (
+          <div
+            style={{
+              background: "var(--surface-2)",
+              border: "1px solid var(--border)",
+              borderRadius: 10,
+              padding: "10px 12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+              fontSize: 12,
+            }}
+          >
+            <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+              <span style={{ fontWeight: 600, color: "var(--text)" }}>
+                Аудиопотоки последнего запуска ({audioDiag.hostName} · {audioDiag.context})
+              </span>
+              <span className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+                stream_offset: {audioDiag.streamOffsetMs >= 0 ? "+" : ""}
+                {audioDiag.streamOffsetMs.toFixed(2)} мс · итог:{" "}
+                {audioDiag.effectiveLatencyMs >= 0 ? "+" : ""}
+                {audioDiag.effectiveLatencyMs.toFixed(2)} мс
+              </span>
+            </div>
+            <div className="grid-2" style={{ gap: 8 }}>
+              <div
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  color: "var(--muted)",
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  padding: "7px 9px",
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ color: "var(--text)", fontWeight: 600, marginBottom: 2 }}>
+                  IN: {audioDiag.input.deviceName}
+                </div>
+                <div>
+                  {audioDiag.input.sampleRate} Hz · {audioDiag.input.channels} ch ·{" "}
+                  {audioDiag.input.sampleFormat}
+                </div>
+                <div>
+                  Буфер: steady <strong>{audioDiag.input.steadyChunkFrames}</strong> фр (
+                  {audioDiag.input.steadyBufferMs.toFixed(2)} мс) · 1-й:{" "}
+                  {audioDiag.input.firstChunkFrames} · min/max: {audioDiag.input.minChunkFrames}/
+                  {audioDiag.input.maxChunkFrames}
+                </div>
+                <div>
+                  Запрошен:{" "}
+                  {audioDiag.input.requestedBufferFrames
+                    ? `${audioDiag.input.requestedBufferFrames} фр${
+                        audioDiag.input.fallbackToDefault ? " (откат на Авто)" : ""
+                      }`
+                    : "Авто"}
+                  {audioDiag.inputCaptureLagMs !== null
+                    ? ` · capture lag: ${audioDiag.inputCaptureLagMs.toFixed(2)} мс`
+                    : ""}
+                </div>
+              </div>
+              <div
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  color: "var(--muted)",
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  padding: "7px 9px",
+                  lineHeight: 1.5,
+                }}
+              >
+                <div style={{ color: "var(--text)", fontWeight: 600, marginBottom: 2 }}>
+                  OUT: {audioDiag.output.deviceName}
+                </div>
+                <div>
+                  {audioDiag.output.sampleRate} Hz · {audioDiag.output.channels} ch ·{" "}
+                  {audioDiag.output.sampleFormat}
+                </div>
+                <div>
+                  Буфер: steady <strong>{audioDiag.output.steadyChunkFrames}</strong> фр (
+                  {audioDiag.output.steadyBufferMs.toFixed(2)} мс) · 1-й:{" "}
+                  {audioDiag.output.firstChunkFrames} · min/max: {audioDiag.output.minChunkFrames}/
+                  {audioDiag.output.maxChunkFrames}
+                </div>
+                <div>
+                  Запрошен:{" "}
+                  {audioDiag.output.requestedBufferFrames
+                    ? `${audioDiag.output.requestedBufferFrames} фр${
+                        audioDiag.output.fallbackToDefault ? " (откат на Авто)" : ""
+                      }`
+                    : "Авто"}
+                  {audioDiag.cpalPlaybackDeltaMs !== null
+                    ? ` · cpal pb-cb: ${audioDiag.cpalPlaybackDeltaMs.toFixed(2)} мс`
+                    : ""}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div style={{ fontSize: 12, color: "var(--muted)" }}>
+            Запусти любую тренировку или калибровку, чтобы увидеть реальные размеры буферов входа и
+            выхода от драйвера.
+          </div>
+        )}
 
         {logInfo?.recentLines && (
           <pre

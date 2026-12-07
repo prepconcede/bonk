@@ -87,18 +87,30 @@ function loadStoredConfig(): SessionConfig {
   }
 }
 
-function loadStoredAudio(): { input: string; output: string; channel: number } {
+function loadStoredAudio(): {
+  input: string;
+  output: string;
+  channel: number;
+  bufferSizeFrames: number | null;
+} {
   try {
     const raw = window.localStorage.getItem(STORAGE_AUDIO_KEY);
-    if (!raw) return { input: "", output: "", channel: 0 };
+    if (!raw) return { input: "", output: "", channel: 0, bufferSizeFrames: null };
     const parsed = JSON.parse(raw);
+    const buf =
+      typeof parsed.bufferSizeFrames === "number" &&
+      Number.isFinite(parsed.bufferSizeFrames) &&
+      parsed.bufferSizeFrames >= 64
+        ? parsed.bufferSizeFrames
+        : null;
     return {
       input: typeof parsed.input === "string" ? parsed.input : "",
       output: typeof parsed.output === "string" ? parsed.output : "",
       channel: typeof parsed.channel === "number" ? parsed.channel : 0,
+      bufferSizeFrames: buf,
     };
   } catch {
-    return { input: "", output: "", channel: 0 };
+    return { input: "", output: "", channel: 0, bufferSizeFrames: null };
   }
 }
 
@@ -140,6 +152,9 @@ export const App: React.FC = () => {
   const [selectedInput, setSelectedInput] = useState<string>(initialAudio.input);
   const [selectedOutput, setSelectedOutput] = useState<string>(initialAudio.output);
   const [channelIndex, setChannelIndex] = useState<number>(initialAudio.channel);
+  const [bufferSizeFrames, setBufferSizeFrames] = useState<number | null>(
+    initialAudio.bufferSizeFrames
+  );
   const [latencyMs, setLatencyMs] = useState<number>(0);
   const [isCalibrated, setIsCalibrated] = useState<boolean>(false);
   const [inputLevel, setInputLevel] = useState<number>(0);
@@ -202,12 +217,17 @@ export const App: React.FC = () => {
     try {
       window.localStorage.setItem(
         STORAGE_AUDIO_KEY,
-        JSON.stringify({ input: selectedInput, output: selectedOutput, channel: channelIndex })
+        JSON.stringify({
+          input: selectedInput,
+          output: selectedOutput,
+          channel: channelIndex,
+          bufferSizeFrames,
+        })
       );
     } catch {
       // ignore
     }
-  }, [selectedInput, selectedOutput, channelIndex]);
+  }, [selectedInput, selectedOutput, channelIndex, bufferSizeFrames]);
 
   useEffect(() => {
     try {
@@ -410,13 +430,14 @@ export const App: React.FC = () => {
         inputDevice: selectedInput || null,
         outputDevice: selectedOutput || null,
         channelIndex,
+        bufferSizeFrames,
         latencyOffsetMs: latencyMs,
       });
       setScreen("live");
     } catch (e) {
       setError(String(e));
     }
-  }, [config, selectedInput, selectedOutput, channelIndex, latencyMs]);
+  }, [config, selectedInput, selectedOutput, channelIndex, bufferSizeFrames, latencyMs]);
 
   const handleSetLiveBpm = useCallback((bpm: number) => {
     const clamped = Math.max(30, Math.min(300, Math.round(bpm)));
@@ -513,6 +534,16 @@ export const App: React.FC = () => {
       loadHistory();
     } catch {
       // ignore
+    }
+  };
+
+  const handleClearHistory = async () => {
+    try {
+      await invoke("clear_sessions");
+      setReport(null);
+      loadHistory();
+    } catch (e) {
+      setError(String(e));
     }
   };
 
@@ -680,6 +711,7 @@ export const App: React.FC = () => {
           }}
           onOpen={handleOpenHistorySession}
           onDelete={handleDeleteHistorySession}
+          onClearAll={handleClearHistory}
           onTrainWeakSpot={handleTrainWeakSpot}
         />
       )}
@@ -705,6 +737,7 @@ export const App: React.FC = () => {
           selectedInput={selectedInput}
           selectedOutput={selectedOutput}
           channelIndex={channelIndex}
+          bufferSizeFrames={bufferSizeFrames}
           latencyMs={latencyMs}
           isCalibrated={isCalibrated}
           inputLevel={inputLevel}
@@ -715,6 +748,7 @@ export const App: React.FC = () => {
           }}
           onSelectOutput={setSelectedOutput}
           onSelectChannel={setChannelIndex}
+          onSelectBufferSize={setBufferSizeFrames}
           onRefreshDevices={loadDevices}
           onOpenCalibration={() => setShowCalibration(true)}
           onPreviewTimbre={handlePreviewTimbre}
@@ -777,6 +811,10 @@ export const App: React.FC = () => {
           inputDevice={selectedInput}
           outputDevice={selectedOutput}
           channelIndex={channelIndex}
+          bufferSizeFrames={bufferSizeFrames}
+          clickTimbre={config.clickTimbre}
+          noiseFloorDb={config.noiseFloorDb}
+          detectorSensitivity={config.detectorSensitivity}
           currentLatencyMs={latencyMs}
           onSave={(val) => {
             setLatencyMs(val);

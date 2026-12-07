@@ -3,10 +3,13 @@ mod db;
 mod logger;
 mod updater;
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use audio::{AudioDevicesInfo, CalibrationResult, LastSessionAudio, LoopbackCalibrationResult};
+use audio::{
+    AudioDevicesInfo, AudioStreamDiagnostics, CalibrationResult, LastSessionAudio,
+    LoopbackCalibrationResult,
+};
 use db::{Database, SessionSummary};
 use logger::LogInfo;
 use updater::UpdateInfo;
@@ -21,9 +24,12 @@ struct AppState {
     monitor_stop: Mutex<Option<Arc<AtomicBool>>>,
     session_stop: Mutex<Option<Arc<AtomicBool>>>,
     snippet_stop: Mutex<Option<Arc<AtomicBool>>>,
+    tuner_stop: Mutex<Option<Arc<AtomicBool>>>,
+    tuner_latency_bits: Arc<AtomicU64>,
     input_level_bits: Arc<AtomicU32>,
     live_bpm: Arc<AtomicU16>,
     last_audio: Arc<Mutex<Option<LastSessionAudio>>>,
+    last_diag: Arc<Mutex<Option<AudioStreamDiagnostics>>>,
 }
 
 impl AppState {
@@ -45,6 +51,14 @@ impl AppState {
 
     fn stop_snippet_inner(&self) {
         if let Ok(mut guard) = self.snippet_stop.lock() {
+            if let Some(flag) = guard.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn stop_tuner_inner(&self) {
+        if let Ok(mut guard) = self.tuner_stop.lock() {
             if let Some(flag) = guard.take() {
                 flag.store(true, Ordering::Relaxed);
             }
@@ -126,14 +140,24 @@ async fn run_calibration(
     input_device: String,
     output_device: String,
     channel_index: usize,
+    buffer_size_frames: Option<u32>,
 ) -> Result<CalibrationResult, String> {
     state.stop_monitor_inner();
     state.stop_session_inner();
+    state.stop_tuner_inner();
 
     let in_name = input_device.clone();
     let out_name = output_device.clone();
+    let last_diag = Arc::clone(&state.last_diag);
     let res = tauri::async_runtime::spawn_blocking(move || {
-        audio::run_calibration_blocking(Some(in_name), Some(out_name), channel_index, app)
+        audio::run_calibration_blocking(
+            Some(in_name),
+            Some(out_name),
+            channel_index,
+            buffer_size_frames,
+            last_diag,
+            app,
+        )
     })
     .await
     .map_err(|e| format!("Ошибка потока калибровки: {e}"))??;
@@ -152,14 +176,24 @@ async fn run_loopback_calibration(
     input_device: String,
     output_device: String,
     channel_index: usize,
+    buffer_size_frames: Option<u32>,
 ) -> Result<LoopbackCalibrationResult, String> {
     state.stop_monitor_inner();
     state.stop_session_inner();
+    state.stop_tuner_inner();
 
     let in_name = input_device.clone();
     let out_name = output_device.clone();
+    let last_diag = Arc::clone(&state.last_diag);
     let res = tauri::async_runtime::spawn_blocking(move || {
-        audio::run_loopback_calibration_blocking(Some(in_name), Some(out_name), channel_index, app)
+        audio::run_loopback_calibration_blocking(
+            Some(in_name),
+            Some(out_name),
+            channel_index,
+            buffer_size_frames,
+            last_diag,
+            app,
+        )
     })
     .await
     .map_err(|e| format!("Ошибка потока loopback-калибровки: {e}"))??;
@@ -172,6 +206,70 @@ async fn run_loopback_calibration(
 }
 
 #[tauri::command]
+fn start_tuner_calibration(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input_device: Option<String>,
+    output_device: Option<String>,
+    channel_index: usize,
+    buffer_size_frames: Option<u32>,
+    initial_latency_ms: f64,
+    bpm: Option<u16>,
+    click_timbre: Option<ClickTimbre>,
+    noise_floor_db: Option<f32>,
+    detector_sensitivity: Option<f32>,
+) -> Result<(), String> {
+    state.stop_monitor_inner();
+    state.stop_session_inner();
+    state.stop_snippet_inner();
+    state.stop_tuner_inner();
+
+    let clamped = initial_latency_ms.clamp(-50.0, 200.0);
+    state
+        .tuner_latency_bits
+        .store(clamped.to_bits(), Ordering::Relaxed);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    audio::spawn_tuner_calibration(
+        input_device,
+        output_device,
+        channel_index,
+        buffer_size_frames,
+        bpm.unwrap_or(100),
+        click_timbre.unwrap_or(ClickTimbre::Sine),
+        noise_floor_db.unwrap_or(-48.0),
+        detector_sensitivity.unwrap_or(1.8),
+        Arc::clone(&state.tuner_latency_bits),
+        Arc::clone(&stop_flag),
+        Arc::clone(&state.last_diag),
+        app,
+    )?;
+
+    if let Ok(mut guard) = state.tuner_stop.lock() {
+        *guard = Some(stop_flag);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_tuner_latency(state: State<'_, AppState>, latency_ms: f64) {
+    let clamped = latency_ms.clamp(-50.0, 200.0);
+    state
+        .tuner_latency_bits
+        .store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn stop_tuner_calibration(state: State<'_, AppState>) {
+    state.stop_tuner_inner();
+}
+
+#[tauri::command]
+fn get_audio_diagnostics(state: State<'_, AppState>) -> Option<AudioStreamDiagnostics> {
+    state.last_diag.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
 fn start_session(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -179,14 +277,16 @@ fn start_session(
     input_device: Option<String>,
     output_device: Option<String>,
     channel_index: usize,
+    buffer_size_frames: Option<u32>,
     latency_offset_ms: f64,
 ) -> Result<(), String> {
     state.stop_monitor_inner();
     state.stop_session_inner();
     state.stop_snippet_inner();
+    state.stop_tuner_inner();
 
     logger::log_info(&format!(
-        "start_session: mode={:?}, min_bpm={}, max_bpm={}, start_bpm={:?}, subs={:?}, tol={}ms, in={:?} ch={}, out={:?}, latency={}ms",
+        "start_session: mode={:?}, min_bpm={}, max_bpm={}, start_bpm={:?}, subs={:?}, tol={}ms, in={:?} ch={}, out={:?}, buf={:?}, latency={}ms",
         config.training_mode,
         config.min_bpm,
         config.max_bpm,
@@ -196,6 +296,7 @@ fn start_session(
         input_device,
         channel_index,
         output_device,
+        buffer_size_frames,
         latency_offset_ms
     ));
 
@@ -207,12 +308,14 @@ fn start_session(
             input_device,
             output_device,
             channel_index,
+            buffer_size_frames,
             latency_offset_ms,
             Arc::clone(&state.input_level_bits),
             Arc::clone(&stop_flag),
             Arc::clone(&state.live_bpm),
             Arc::clone(&state.db),
             Arc::clone(&state.last_audio),
+            Arc::clone(&state.last_diag),
             app,
         )
     } else {
@@ -222,11 +325,13 @@ fn start_session(
             input_device,
             output_device,
             channel_index,
+            buffer_size_frames,
             latency_offset_ms,
             Arc::clone(&state.input_level_bits),
             Arc::clone(&stop_flag),
             Arc::clone(&state.db),
             Arc::clone(&state.last_audio),
+            Arc::clone(&state.last_diag),
             app,
         )
     };
@@ -269,6 +374,16 @@ fn get_session_report(
 #[tauri::command]
 fn delete_session(state: State<'_, AppState>, session_id: i64) -> Result<(), String> {
     state.db.delete_session(session_id)
+}
+
+#[tauri::command]
+fn clear_sessions(state: State<'_, AppState>) -> Result<usize, String> {
+    if let Ok(mut slot) = state.last_audio.lock() {
+        *slot = None;
+    }
+    let count = state.db.clear_all_sessions()?;
+    logger::log_info(&format!("clear_sessions: deleted {count} sessions"));
+    Ok(count)
 }
 
 #[tauri::command]
@@ -499,9 +614,12 @@ pub fn run() {
                 monitor_stop: Mutex::new(None),
                 session_stop: Mutex::new(None),
                 snippet_stop: Mutex::new(None),
+                tuner_stop: Mutex::new(None),
+                tuner_latency_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
                 input_level_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
                 live_bpm: Arc::new(AtomicU16::new(90)),
                 last_audio: Arc::new(Mutex::new(None)),
+                last_diag: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -514,12 +632,17 @@ pub fn run() {
             set_calibration,
             run_calibration,
             run_loopback_calibration,
+            start_tuner_calibration,
+            set_tuner_latency,
+            stop_tuner_calibration,
+            get_audio_diagnostics,
             start_session,
             set_live_bpm,
             stop_session,
             list_sessions,
             get_session_report,
             delete_session,
+            clear_sessions,
             get_history_analytics,
             get_gamification,
             send_practice_notification,

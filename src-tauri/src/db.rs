@@ -364,6 +364,20 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_all_sessions(&self) -> Result<usize, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM beat_events", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM session_blocks", [])
+            .map_err(|e| e.to_string())?;
+        let deleted = tx
+            .execute("DELETE FROM sessions", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
+    }
+
     pub fn get_history_analytics(
         &self,
         limit_sessions: usize,

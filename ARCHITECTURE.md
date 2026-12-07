@@ -87,12 +87,16 @@
 | `get_input_level()` | Возвращает текущий уровень входа `f32` (`0.0..1.0`). |
 | `get_calibration(inputDevice, outputDevice)` | Читает сохраненную задержку (мс) из SQLite (`0.0`, если нет). |
 | `set_calibration(inputDevice, outputDevice, latencyMs)` | Сохраняет ручную/автоматическую задержку в SQLite. |
-| `run_calibration(inputDevice, outputDevice, channelIndex)` | Проигрывает 10 кликов в 100 BPM, записывает вход, считает медиану задержки и сохраняет в SQLite. |
-| `start_session(config, inputDevice, outputDevice, channelIndex, latencyOffsetMs)` | Генерирует `SessionPlan` и запускает аудио-поток сессии. |
+| `run_calibration(inputDevice, outputDevice, channelIndex, bufferSizeFrames)` | Проигрывает 10 кликов в 100 BPM, записывает вход, считает медиану задержки и сохраняет в SQLite. |
+| `run_loopback_calibration(inputDevice, outputDevice, channelIndex, bufferSizeFrames)` | Импульсный loopback-тест (8 импульсов) с проверкой `SNR` и `jitter`, сохраняет чистую аппаратную задержку в SQLite. |
+| `start_tuner_calibration(...)` / `set_tuner_latency(latencyMs)` / `stop_tuner_calibration()` | Непрерывный live-тюнер калибровки с изменением компенсации на лету без перезапуска аудиопотоков. |
+| `get_audio_diagnostics()` | Возвращает `AudioStreamDiagnostics` последнего запуска (хост, реальные размеры буферов `IN/OUT`, `stream_offset_ms`). |
+| `start_session(config, inputDevice, outputDevice, channelIndex, bufferSizeFrames, latencyOffsetMs)` | Генерирует `SessionPlan` (или запускает live-режим) и стартует аудио-поток сессии. |
 | `stop_session()` | Досрочно завершает сессию (анализ все равно запускается по сыгранной части). |
 | `list_sessions()` | Возвращает до 100 последних `SessionSummary` из SQLite. |
 | `get_session_report(sessionId)` | Восстанавливает полный `SessionReport` по `beat_events` из SQLite. |
 | `delete_session(sessionId)` | Удаляет сессию каскадно (`ON DELETE CASCADE`). |
+| `clear_sessions()` | Удаляет все сессии и их события из SQLite (не затрагивая `device_calibrations`). |
 | `recalculate_report(report, newToleranceMs)` | Пересчитывает % попаданий и разбивки под новое окно допуска без изменения БД. |
 | `has_session_audio(sessionId)` | Проверяет, доступен ли в RAM аудио-буфер указанной сессии (для разбора промахов). |
 | `get_beat_waveform(targetMs, detectedMs, toleranceMs)` | Возвращает `WaveformSlice` (`±130 мс`) вокруг выбранной доли для мини-осциллографа. |
@@ -101,8 +105,10 @@
 | `stop_beat_snippet()` | Останавливает текущее воспроизведение фрагмента. |
 
 ### Events (Backend -> Frontend)
-- `calibration:beat` (`number`: `1..10`) — номер текущего клика в калибровке.
+- `calibration:beat` (`number`) — номер текущего клика в калибровке / тюнере.
+- `calibration:tuner-hit` (`TunerHitPayload`) — результат каждого удара в режиме тюнера (смещение, среднее за 8 ударов, `jitter`).
 - `session:tick` (`SessionTickPayload`) — приходит на каждый клик метронома (BPM, длительность, фаза `isCountIn`, номер такта и доли, `elapsedMs`, `totalMs`).
+- `session:live-feedback` (`LiveFeedbackPayload`) — результат оценки доли (и сабдивиженов) в реальном времени.
 - `session:complete` (`SessionReport`) — приходит после окончания сессии, анализа транзиентов и записи в SQLite.
 
 ---
