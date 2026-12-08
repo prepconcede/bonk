@@ -2038,7 +2038,7 @@ pub fn spawn_live_session(
 /// Plays a mixed snippet (recorded DI aligned by latency + synthesized metronome click)
 /// centered around `target_ms`.
 /// - Isolated hit mode (`half_window_ms <= 250.0`): plays exactly the mini-waveform window (`±130 ms`)
-///   with a single reference click at `target_ms` (works for missed beats too) and optional `speed` (`1.0` / `0.5`).
+///   with a single reference click at `target_ms` (works for missed beats too) and optional `speed` (`1.0` / `0.5` / `0.25`).
 /// - Context mode (`half_window_ms > 250.0`): plays `±1000 ms` with the target click distinctly accented
 ///   and surrounding clicks softer so the inspected beat stands out clearly.
 pub fn spawn_beat_snippet(

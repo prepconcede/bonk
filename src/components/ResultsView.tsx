@@ -163,7 +163,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [waveform, setWaveform] = useState<WaveformSlice | null>(null);
   const [playingMode, setPlayingMode] = useState<"hit" | "context" | null>(null);
-  const [snippetSpeed, setSnippetSpeed] = useState<1 | 0.5>(1);
+  const [snippetSpeed, setSnippetSpeed] = useState<1 | 0.5 | 0.25>(1);
   const [snippetError, setSnippetError] = useState<string | null>(null);
   const playTimerRef = useRef<number | null>(null);
 
@@ -250,7 +250,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     await applyReportView(fullReport, fullReport.toleranceMs, next);
   };
 
-  const handlePlaySnippet = async (mode: "hit" | "context", speedOverride?: 1 | 0.5) => {
+  const handlePlaySnippet = async (mode: "hit" | "context", speedOverride?: 1 | 0.5 | 0.25) => {
     if (!selectedBeat) return;
     setSnippetError(null);
     const speed = mode === "hit" ? (speedOverride ?? snippetSpeed) : 1;
@@ -551,17 +551,25 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                     >
                       {playingMode === "hit"
                         ? "Играет..."
-                        : `▶ Удар${snippetSpeed === 0.5 ? " (0.5×)" : ""}`}
+                        : `▶ Удар${snippetSpeed !== 1 ? ` (${snippetSpeed}×)` : ""}`}
                     </button>
-                    <button
-                      type="button"
-                      className={`pill ${snippetSpeed === 0.5 ? "active" : ""}`}
-                      style={{ padding: "4px 9px", fontSize: 11.5 }}
-                      title="Замедлить прослушивание удара в 2 раза (0.5×), чтобы лучше слышать флэм"
-                      onClick={() => setSnippetSpeed((s) => (s === 1 ? 0.5 : 1))}
+                    <div
+                      className="pill-group"
+                      style={{ gap: 4 }}
+                      title="Скорость прослушивания удара (0.5× и 0.25× помогают лучше слышать флэм)"
                     >
-                      {snippetSpeed === 0.5 ? "0.5×" : "1×"}
-                    </button>
+                      {([1, 0.5, 0.25] as const).map((spd) => (
+                        <button
+                          key={spd}
+                          type="button"
+                          className={`pill ${snippetSpeed === spd ? "active" : ""}`}
+                          style={{ padding: "4px 7px", fontSize: 11.5 }}
+                          onClick={() => setSnippetSpeed(spd)}
+                        >
+                          {spd}×
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
                       className="btn btn-secondary"
