@@ -4,6 +4,7 @@ dist/
 target/
 src-tauri/target/
 release/
+.cargo/config.toml
 
 # Local databases & logs
 *.db

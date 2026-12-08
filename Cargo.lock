@@ -223,6 +223,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "shiba-audio",
  "tauri",
  "tauri-build",
  "ureq",
@@ -2871,8 +2872,8 @@ name = "rhythm-core"
 version = "0.1.0"
 dependencies = [
  "rand",
- "rustfft",
  "serde",
+ "shiba-dsp",
 ]
 
 [[package]]
@@ -3225,6 +3226,24 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shiba-audio"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "cpal",
+ "serde",
+ "shiba-dsp",
+]
+
+[[package]]
+name = "shiba-dsp"
+version = "0.1.0"
+dependencies = [
+ "rustfft",
+ "serde",
 ]
 
 [[package]]

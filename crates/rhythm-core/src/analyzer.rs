@@ -129,6 +129,8 @@ pub fn analyze_with_onsets(
         .map(|&t| DetectedOnset {
             time_ms: t,
             strength: 1.0,
+            attack_peak_db: -6.0,
+            short_rms_db: -12.0,
         })
         .collect();
     analyze_with_detected_onsets(

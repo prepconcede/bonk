@@ -228,9 +228,8 @@ fn start_tuner_calibration(
     state
         .tuner_latency_bits
         .store(clamped.to_bits(), Ordering::Relaxed);
-    let stop_flag = Arc::new(AtomicBool::new(false));
 
-    audio::spawn_tuner_calibration(
+    let stop_flag = audio::spawn_tuner_calibration(
         input_device,
         output_device,
         channel_index,
@@ -240,7 +239,6 @@ fn start_tuner_calibration(
         noise_floor_db.unwrap_or(-48.0),
         detector_sensitivity.unwrap_or(1.8),
         Arc::clone(&state.tuner_latency_bits),
-        Arc::clone(&stop_flag),
         Arc::clone(&state.last_diag),
         app,
     )?;
