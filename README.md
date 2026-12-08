@@ -84,6 +84,7 @@
 
 ## Стек и разработка
 
+- **Общая DSP/аудио-библиотека:** [`shiba-audio`](https://github.com/prepconcede/shiba-audio) (`shiba-dsp` + `shiba-audio` — детектор транзиентов, `VoiceEngine`, WASAPI QPC синхронизация и калибровки, общие с проектом **Monk**).
 - **Ядро / DSP:** чистый Rust ([crates/rhythm-core](crates/rhythm-core)) без OS/UI-зависимостей, покрыт юнит-тестами (`30/30`).
 - **Аудио и БД:** `cpal` (WASAPI / CoreAudio) + `rusqlite` (встроенный SQLite).
 - **Оболочка и UI:** Tauri v2 + React 18 + TypeScript + Vite 6.

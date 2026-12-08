@@ -21,7 +21,11 @@
 ## 2. Стек и структура репозитория
 
 - **Оболочка:** Tauri v2 (Windows Desktop сейчас, Android через `tauri android init` позже).
-- **Ядро / DSP:** Rust (`crates/rhythm-core`), без UI и OS-зависимостей.
+- **Общее аудио/DSP-ядро:** [`shiba-audio`](https://github.com/prepconcede/shiba-audio.git) (локально `C:\Users\ivank\Ai\Projects\shiba-audio`), используется совместно с проектом **Monk**:
+  - `shiba-dsp` — чистый Rust (`transient.rs` с метриками динамики, `VoiceEngine` 4 тембра клика, математика калибровок).
+  - `shiba-audio` — `cpal`-слой (`StreamSyncState` с WASAPI QPC wall-clock синхронизацией, `AudioStreamDiagnostics`, потоки Loopback / Tap / Live-тюнера калибровки, VU-монитор).
+  - Для мгновенной локальной разработки в `.cargo/config.toml` (в `.gitignore`) прописан `[patch."https://github.com/prepconcede/shiba-audio.git"]` на `../shiba-audio/crates/...`. Правки в `shiba-audio` сразу отрабатывают и в Bonk, и в Monk; перед релизом/CI их нужно запушить в `shiba-audio`.
+- **Ядро / DSP:** Rust (`crates/rhythm-core`), без UI и OS-зависимостей (реэкспортирует `shiba-dsp`).
 - **Аудио:** `cpal` (WASAPI на Windows, Oboe/AAudio на Android).
 - **БД:** `rusqlite` с `features = ["bundled"]` (SQLite внутри бинарника, без внешних DLL).
 - **Фронтенд:** React 18 + TypeScript + Vite 6 (темная минималистичная адаптивная верстка, без тяжелых UI-фреймворков).

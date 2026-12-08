@@ -29,7 +29,12 @@
 
 ---
 
-## 2. Ядро `crates/rhythm-core`
+## 2. Общая библиотека `shiba-audio` и ядро `crates/rhythm-core`
+
+Общие примитивы DSP и аудио вынесены в отдельный репозиторий [`shiba-audio`](https://github.com/prepconcede/shiba-audio.git) (используется в **Bonk** и **Monk**):
+- **`shiba-dsp`** (чистый Rust): `transient` (`detect_onsets` с полями `attack_peak_db`/`short_rms_db`, `score_live_window`, `estimate_calibration_latency`, `estimate_loopback_latency`) и `voice_engine` (`VoiceEngine`, `ClickTimbre`, `ClickLevel`). Реэкспортируется в `crates/rhythm-core`.
+- **`shiba-audio`** (`cpal` без привязки к Tauri): `StreamSyncState` (QPC wall-clock `Instant::now()` синхронизация на Windows WASAPI по коллбэкам `#2..#5` + `StreamInstant` на macOS), `AudioStreamDiagnostics`, `run_tap_calibration`, `run_loopback_calibration`, `start_tuner_calibration`. Подключается в `src-tauri/src/audio.rs`.
+- Локально `.cargo/config.toml` (gitignored) патчит `shiba-audio` на `../shiba-audio/crates/...`, а в GitHub Actions Cargo тянет `branch = "main"` напрямую из GitHub.
 
 ### `models.rs`
 Базовые сериализуемые структуры (`camelCase` для прямого соответствия TypeScript в `src/types.ts`):
