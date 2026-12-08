@@ -25,6 +25,26 @@ pub use shiba_audio::{
 };
 use shiba_audio::{compute_stream_start_offset_ms, StreamSyncState};
 
+fn log_session_done(context: &str, report: &SessionReport, effective_latency_ms: f64) {
+    let mean_str = report
+        .mean_offset_ms
+        .map(|m| format!("{m:+.2}ms"))
+        .unwrap_or_else(|| "none".to_string());
+    let std_str = report
+        .std_dev_ms
+        .map(|s| format!("{s:.2}ms"))
+        .unwrap_or_else(|| "none".to_string());
+    let implied_str = report
+        .mean_offset_ms
+        .map(|m| format!("{:.2}ms", effective_latency_ms + m))
+        .unwrap_or_else(|| "none".to_string());
+    logger::log_info(&format!(
+        "session_done[{context}]: beats={} hit_rate={:.1}% mean_delta={mean_str} std={std_str} effective={effective_latency_ms:.2}ms implied_raw={implied_str}",
+        report.total_beats,
+        report.hit_rate,
+    ));
+}
+
 fn build_and_store_diagnostics(
     context: &str,
     in_sync: &Arc<Mutex<Option<StreamSyncState>>>,
@@ -964,6 +984,7 @@ pub fn spawn_training_session(
         );
 
         if report.total_beats > 0 {
+            log_session_done("training_session", &report, effective_latency_ms);
             if let Ok(id) = db.save_session(&plan, &report) {
                 report.id = Some(id);
             }
@@ -1492,6 +1513,7 @@ pub fn spawn_live_session(
         );
 
         if report.total_beats > 0 {
+            log_session_done("live_session", &report, effective_latency_ms);
             if let Ok(id) = db.save_session(&plan, &report) {
                 report.id = Some(id);
             }
