@@ -162,25 +162,40 @@ impl StreamSyncState {
             self.max_chunk_frames = chunk_frames;
         }
 
-        // IMPORTANT (Windows WASAPI bug in cpal 0.15):
-        // cpal computes `ts.playback = ts.callback + frames_available / sr`.
-        // On callback #1 the render buffer is empty (padding == 0), so `frames_available` equals
-        // the entire WASAPI buffer (~20-30ms), even though sample 0 starts playing immediately at
-        // `ts.callback`. Moreover, `frames_available` on callback #1 can vary between runs on some
-        // drivers, causing ±10-15ms session-to-session calibration jumps!
-        // On Windows we therefore anchor frame 0 directly to `ts.callback` on callback #1.
+        // IMPORTANT (Windows WASAPI in cpal 0.15):
+        // 1. cpal computes `ts.playback = ts.callback + frames_available / sr`, which is wrong on
+        //    callback #1 (empty render buffer => `frames_available == max_frames_in_buffer`, ~22ms).
+        // 2. Callback #1 only pre-fills the empty render buffer at an arbitrary wall-clock phase
+        //    (0..10ms before the next WASAPI engine tick). The audio engine actually pulls
+        //    `synth[0..]` on the tick that triggers callback #2, and on callback #k (k >= 2)
+        //    exactly `frames_before - first_chunk_frames` frames have elapsed since that first
+        //    engine pull. Anchoring `origin_instant` on callback #2..#3 locks output origin to
+        //    the WASAPI engine clock (same 10ms clock as input) and eliminates the ±10ms startup
+        //    phase jump between runs.
         // On macOS (CoreAudio) and other hosts, `ts.playback` is the true host playback time.
-        if self.callbacks_seen == 1 && self.sample_rate > 0 {
+        if self.sample_rate > 0 {
             #[cfg(target_os = "windows")]
             {
-                let _ = frames_before;
-                self.origin_instant = Some(ts.callback);
+                if self.callbacks_seen == 1 {
+                    self.origin_instant = Some(ts.callback);
+                } else if self.callbacks_seen <= 3 {
+                    let elapsed_since_first_pull =
+                        frames_before.saturating_sub(self.first_chunk_frames as u64);
+                    let offset_dur = Duration::from_secs_f64(
+                        (elapsed_since_first_pull as f64) / (self.sample_rate as f64),
+                    );
+                    if let Some(origin) = ts.callback.sub(offset_dur) {
+                        self.origin_instant = Some(origin);
+                    }
+                }
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let offset_dur =
-                    Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
-                self.origin_instant = ts.playback.sub(offset_dur).or(Some(ts.callback));
+                if self.callbacks_seen == 1 {
+                    let offset_dur =
+                        Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
+                    self.origin_instant = ts.playback.sub(offset_dur).or(Some(ts.callback));
+                }
             }
         }
     }
@@ -1322,7 +1337,7 @@ pub fn spawn_training_session(
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
                     .unwrap_or(0);
-                if in_cbs >= 3 && out_cbs >= 2 {
+                if in_cbs >= 3 && out_cbs >= 3 {
                     if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
                         stream_offset_resolved = Some(off);
                         diag_logged = true;
@@ -1700,7 +1715,7 @@ pub fn spawn_live_session(
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
                     .unwrap_or(0);
-                if in_cbs >= 3 && out_cbs >= 2 {
+                if in_cbs >= 3 && out_cbs >= 3 {
                     if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
                         stream_offset_resolved = Some(off);
                         diag_logged = true;
@@ -1932,7 +1947,7 @@ pub fn spawn_live_session(
         let effective_latency_ms = latency_offset_ms + final_stream_offset;
         if !diag_logged {
             build_and_store_diagnostics(
-                "training_session",
+                "live_session",
                 &in_sync,
                 &out_sync,
                 final_stream_offset,
@@ -2408,7 +2423,7 @@ pub fn spawn_tuner_calibration(
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
                     .unwrap_or(0);
-                if in_cbs >= 3 && out_cbs >= 2 {
+                if in_cbs >= 3 && out_cbs >= 3 {
                     if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
                         stream_offset_resolved = Some(off);
                         diag_logged = true;
