@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, Sample, SampleFormat, Stream, StreamConfig};
@@ -65,7 +65,11 @@ struct StreamSyncState {
     steady_chunk_frames: usize,
     min_chunk_frames: usize,
     max_chunk_frames: usize,
-    /// Estimated StreamInstant corresponding to frame 0 of this stream.
+    /// Shared monotonic epoch for wall-clock stream alignment (used on Windows WASAPI).
+    epoch: Instant,
+    /// Estimated wall-clock time (ms relative to `epoch`) corresponding to frame 0 of this stream.
+    origin_wall_ms: Option<f64>,
+    /// Estimated cpal::StreamInstant corresponding to frame 0 of this stream (used on non-Windows).
     origin_instant: Option<cpal::StreamInstant>,
     /// Diagnostic: for input, `callback - capture` (ms); for output, `playback - callback` (ms).
     ts_delta_ms: Option<f64>,
@@ -79,6 +83,7 @@ impl StreamSyncState {
         sample_format: SampleFormat,
         requested_buffer_frames: Option<u32>,
         fallback_to_default: bool,
+        epoch: Instant,
     ) -> Self {
         Self {
             device_name,
@@ -93,6 +98,8 @@ impl StreamSyncState {
             steady_chunk_frames: 0,
             min_chunk_frames: usize::MAX,
             max_chunk_frames: 0,
+            epoch,
+            origin_wall_ms: None,
             origin_instant: None,
             ts_delta_ms: None,
         }
@@ -102,6 +109,7 @@ impl StreamSyncState {
         if chunk_frames == 0 {
             return;
         }
+        let now_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
         let frames_before = self.frames_seen;
         self.callbacks_seen = self.callbacks_seen.saturating_add(1);
         self.frames_seen = self.frames_seen.saturating_add(chunk_frames as u64);
@@ -117,27 +125,41 @@ impl StreamSyncState {
             self.max_chunk_frames = chunk_frames;
         }
 
-        // Capture origin_instant on callback #1, and refine on callback #2..#3 where
-        // WASAPI GetBuffer QPC timestamps are guaranteed to be settled.
-        if self.callbacks_seen <= 3 && self.sample_rate > 0 {
-            let offset_dur =
-                Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
-            let lag = signed_duration_ms(ts.capture, ts.callback);
-            if let Some(lag_ms) = lag {
-                if lag_ms.abs() <= 500.0 {
-                    self.ts_delta_ms = Some(lag_ms);
-                }
-            }
-            if let Some(origin) = ts.capture.sub(offset_dur) {
-                // Only accept capture timestamp if it is reasonably close to callback timestamp
-                let capture_sane = lag.map(|m| m.abs() <= 500.0).unwrap_or(false);
-                if capture_sane {
-                    self.origin_instant = Some(origin);
-                } else if self.origin_instant.is_none() {
-                    if let Some(cb_origin) = ts.callback.sub(offset_dur) {
-                        self.origin_instant = Some(cb_origin);
+        if self.sample_rate > 0 {
+            // Track cpal capture timestamp for diagnostics (and primary sync on macOS/CoreAudio).
+            if self.callbacks_seen <= 3 {
+                let offset_dur =
+                    Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
+                let lag = signed_duration_ms(ts.capture, ts.callback);
+                if let Some(lag_ms) = lag {
+                    if lag_ms.abs() <= 500.0 {
+                        self.ts_delta_ms = Some(lag_ms);
                     }
                 }
+                if let Some(origin) = ts.capture.sub(offset_dur) {
+                    let capture_sane = lag.map(|m| m.abs() <= 500.0).unwrap_or(false);
+                    if capture_sane {
+                        self.origin_instant = Some(origin);
+                    } else if self.origin_instant.is_none() {
+                        if let Some(cb_origin) = ts.callback.sub(offset_dur) {
+                            self.origin_instant = Some(cb_origin);
+                        }
+                    }
+                }
+            }
+
+            // On Windows WASAPI, `IAudioCaptureClient::GetBuffer` QPC timestamps can jump by
+            // ±1 engine period (10ms / 10.67ms) between runs depending on driver clock phase,
+            // and callback #1 arrives at an arbitrary phase before callback #2.
+            // Anchor frame 0 to the monotonic wall clock (QPC via Instant::now()) across
+            // settled callbacks #2..#5, taking the minimum to reject one-sided OS scheduler jitter.
+            if (2..=5).contains(&self.callbacks_seen) {
+                let frames_after_ms = (self.frames_seen as f64) * 1000.0 / (self.sample_rate as f64);
+                let origin_ms = now_ms - frames_after_ms;
+                self.origin_wall_ms = Some(match self.origin_wall_ms {
+                    Some(prev) => prev.min(origin_ms),
+                    None => origin_ms,
+                });
             }
         }
     }
@@ -146,6 +168,7 @@ impl StreamSyncState {
         if chunk_frames == 0 {
             return;
         }
+        let now_ms = self.epoch.elapsed().as_secs_f64() * 1000.0;
         let frames_before = self.frames_seen;
         self.callbacks_seen = self.callbacks_seen.saturating_add(1);
         self.frames_seen = self.frames_seen.saturating_add(chunk_frames as u64);
@@ -162,17 +185,6 @@ impl StreamSyncState {
             self.max_chunk_frames = chunk_frames;
         }
 
-        // IMPORTANT (Windows WASAPI in cpal 0.15):
-        // 1. cpal computes `ts.playback = ts.callback + frames_available / sr`, which is wrong on
-        //    callback #1 (empty render buffer => `frames_available == max_frames_in_buffer`, ~22ms).
-        // 2. Callback #1 only pre-fills the empty render buffer at an arbitrary wall-clock phase
-        //    (0..10ms before the next WASAPI engine tick). The audio engine actually pulls
-        //    `synth[0..]` on the tick that triggers callback #2, and on callback #k (k >= 2)
-        //    exactly `frames_before - first_chunk_frames` frames have elapsed since that first
-        //    engine pull. Anchoring `origin_instant` on callback #2..#3 locks output origin to
-        //    the WASAPI engine clock (same 10ms clock as input) and eliminates the ±10ms startup
-        //    phase jump between runs.
-        // On macOS (CoreAudio) and other hosts, `ts.playback` is the true host playback time.
         if self.sample_rate > 0 {
             #[cfg(target_os = "windows")]
             {
@@ -188,9 +200,26 @@ impl StreamSyncState {
                         self.origin_instant = Some(origin);
                     }
                 }
+
+                // On Windows WASAPI, callback #1 pre-fills the full render buffer (e.g. 1056/1126 fr),
+                // and callbacks #2..#5 fire on the steady WASAPI engine ticks as each chunk is pulled.
+                // Anchor output origin to the monotonic wall clock across callbacks #2..#5, taking
+                // the minimum to reject one-sided OS scheduler wake-up jitter.
+                if (2..=5).contains(&self.callbacks_seen) {
+                    let elapsed_since_first_pull =
+                        frames_before.saturating_sub(self.first_chunk_frames as u64);
+                    let elapsed_ms =
+                        (elapsed_since_first_pull as f64) * 1000.0 / (self.sample_rate as f64);
+                    let origin_ms = now_ms - elapsed_ms;
+                    self.origin_wall_ms = Some(match self.origin_wall_ms {
+                        Some(prev) => prev.min(origin_ms),
+                        None => origin_ms,
+                    });
+                }
             }
             #[cfg(not(target_os = "windows"))]
             {
+                let _ = now_ms;
                 if self.callbacks_seen == 1 {
                     let offset_dur =
                         Duration::from_secs_f64((frames_before as f64) / (self.sample_rate as f64));
@@ -248,6 +277,17 @@ fn compute_stream_start_offset_ms(
     let o_guard = out_sync.lock().ok()?;
     let i = i_guard.as_ref()?;
     let o = o_guard.as_ref()?;
+
+    #[cfg(target_os = "windows")]
+    {
+        if let (Some(i_wall), Some(o_wall)) = (i.origin_wall_ms, o.origin_wall_ms) {
+            let ms = o_wall - i_wall;
+            if ms.abs() <= 500.0 {
+                return Some(ms);
+            }
+        }
+    }
+
     let (Some(i_orig), Some(o_orig)) = (i.origin_instant, o.origin_instant) else {
         return None;
     };
@@ -257,6 +297,13 @@ fn compute_stream_start_offset_ms(
         }
     }
     Some(0.0)
+}
+
+fn compute_cpal_stream_offset_ms(i: &StreamSyncState, o: &StreamSyncState) -> Option<f64> {
+    let (Some(i_orig), Some(o_orig)) = (i.origin_instant, o.origin_instant) else {
+        return None;
+    };
+    signed_duration_ms(i_orig, o_orig).filter(|ms| ms.abs() <= 500.0)
 }
 
 fn build_and_store_diagnostics(
@@ -290,8 +337,10 @@ fn build_and_store_diagnostics(
         effective_latency_ms: (effective_latency_ms * 100.0).round() / 100.0,
     };
 
+    let cpal_off = compute_cpal_stream_offset_ms(&i_state, &o_state)
+        .map(|v| (v * 100.0).round() / 100.0);
     logger::log_info(&format!(
-        "audio_diag[{context}] host={host_name} | IN: '{}' {}Hz {}ch {} req={:?} first={} steady={} ({:.2}ms) min={} max={} lag={:?}ms | OUT: '{}' {}Hz {}ch {} req={:?} first={} steady={} ({:.2}ms) min={} max={} cpal_pb_delta={:?}ms | stream_offset={:.2}ms applied={:.1}ms effective={:.2}ms",
+        "audio_diag[{context}] host={host_name} | IN: '{}' {}Hz {}ch {} req={:?} first={} steady={} ({:.2}ms) min={} max={} lag={:?}ms | OUT: '{}' {}Hz {}ch {} req={:?} first={} steady={} ({:.2}ms) min={} max={} cpal_pb_delta={:?}ms | stream_offset={:.2}ms cpal_offset={:?}ms applied={:.1}ms effective={:.2}ms",
         diag.input.device_name,
         diag.input.sample_rate,
         diag.input.channels,
@@ -315,6 +364,7 @@ fn build_and_store_diagnostics(
         diag.output.max_chunk_frames,
         diag.cpal_playback_delta_ms,
         diag.stream_offset_ms,
+        cpal_off,
         diag.applied_latency_ms,
         diag.effective_latency_ms,
     ));
@@ -507,7 +557,7 @@ fn build_input_stream<F>(
     device: &Device,
     channel_index: usize,
     preferred_buffer_frames: Option<u32>,
-    sync_slot: Option<Arc<Mutex<Option<StreamSyncState>>>>,
+    sync_slot: Option<(Arc<Mutex<Option<StreamSyncState>>>, Instant)>,
     on_mono: F,
 ) -> Result<(Stream, u32), String>
 where
@@ -532,7 +582,7 @@ where
     let on_mono = Arc::new(Mutex::new(on_mono));
 
     let try_build = |cfg: &StreamConfig, fallback: bool| -> Result<Stream, cpal::BuildStreamError> {
-        if let Some(ref slot) = sync_slot {
+        if let Some((ref slot, epoch)) = sync_slot {
             if let Ok(mut g) = slot.lock() {
                 *g = Some(StreamSyncState::new(
                     device_name.clone(),
@@ -541,6 +591,7 @@ where
                     sample_format,
                     requested,
                     fallback,
+                    epoch,
                 ));
             }
         }
@@ -548,7 +599,7 @@ where
             eprintln!("Input stream error: {err}");
             logger::log_error(&format!("Input stream error: {err}"));
         };
-        let cb_slot = sync_slot.clone();
+        let cb_slot = sync_slot.as_ref().map(|(s, _)| Arc::clone(s));
         let cb_mono = Arc::clone(&on_mono);
 
         match sample_format {
@@ -655,7 +706,7 @@ where
 fn build_output_stream<F>(
     device: &Device,
     preferred_buffer_frames: Option<u32>,
-    sync_slot: Option<Arc<Mutex<Option<StreamSyncState>>>>,
+    sync_slot: Option<(Arc<Mutex<Option<StreamSyncState>>>, Instant)>,
     next_mono: F,
 ) -> Result<(Stream, u32), String>
 where
@@ -679,7 +730,7 @@ where
     let next_mono = Arc::new(Mutex::new(next_mono));
 
     let try_build = |cfg: &StreamConfig, fallback: bool| -> Result<Stream, cpal::BuildStreamError> {
-        if let Some(ref slot) = sync_slot {
+        if let Some((ref slot, epoch)) = sync_slot {
             if let Ok(mut g) = slot.lock() {
                 *g = Some(StreamSyncState::new(
                     device_name.clone(),
@@ -688,6 +739,7 @@ where
                     sample_format,
                     requested,
                     fallback,
+                    epoch,
                 ));
             }
         }
@@ -695,7 +747,7 @@ where
             eprintln!("Output stream error: {err}");
             logger::log_error(&format!("Output stream error: {err}"));
         };
-        let cb_slot = sync_slot.clone();
+        let cb_slot = sync_slot.as_ref().map(|(s, _)| Arc::clone(s));
         let cb_next = Arc::clone(&next_mono);
 
         match sample_format {
@@ -875,6 +927,7 @@ pub fn run_calibration_blocking(
     let in_dev = find_input_device(input_name.as_deref())?;
     let out_dev = find_output_device(output_name.as_deref())?;
 
+    let sync_epoch = Instant::now();
     let in_sync = Arc::new(Mutex::new(None));
     let out_sync = Arc::new(Mutex::new(None));
 
@@ -883,7 +936,7 @@ pub fn run_calibration_blocking(
         &in_dev,
         channel_index,
         preferred_buffer_frames,
-        Some(Arc::clone(&in_sync)),
+        Some((Arc::clone(&in_sync), sync_epoch)),
         move |mono| {
             let _ = rec_tx.send(mono.to_vec());
         },
@@ -910,7 +963,7 @@ pub fn run_calibration_blocking(
     let (out_stream, _) = build_output_stream(
         &out_dev,
         preferred_buffer_frames,
-        Some(Arc::clone(&out_sync)),
+        Some((Arc::clone(&out_sync), sync_epoch)),
         move || {
             let (s, triggered) = synth.next_sample();
             if let Some(idx) = triggered {
@@ -1007,6 +1060,7 @@ pub fn run_loopback_calibration_blocking(
     let in_dev = find_input_device(input_name.as_deref())?;
     let out_dev = find_output_device(output_name.as_deref())?;
 
+    let sync_epoch = Instant::now();
     let in_sync = Arc::new(Mutex::new(None));
     let out_sync = Arc::new(Mutex::new(None));
 
@@ -1015,7 +1069,7 @@ pub fn run_loopback_calibration_blocking(
         &in_dev,
         channel_index,
         preferred_buffer_frames,
-        Some(Arc::clone(&in_sync)),
+        Some((Arc::clone(&in_sync), sync_epoch)),
         move |mono| {
             let _ = rec_tx.send(mono.to_vec());
         },
@@ -1042,7 +1096,7 @@ pub fn run_loopback_calibration_blocking(
     let (out_stream, _) = build_output_stream(
         &out_dev,
         preferred_buffer_frames,
-        Some(Arc::clone(&out_sync)),
+        Some((Arc::clone(&out_sync), sync_epoch)),
         move || {
             let (s, triggered) = synth.next_sample();
             if let Some(idx) = triggered {
@@ -1145,6 +1199,7 @@ pub fn spawn_training_session(
                 .sample_rate()
                 .0;
 
+            let sync_epoch = Instant::now();
             let in_sync = Arc::new(Mutex::new(None));
             let out_sync = Arc::new(Mutex::new(None));
 
@@ -1155,7 +1210,7 @@ pub fn spawn_training_session(
                 &in_dev,
                 channel_index,
                 preferred_buffer_frames,
-                Some(Arc::clone(&in_sync)),
+                Some((Arc::clone(&in_sync), sync_epoch)),
                 move |mono| {
                     let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                     let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
@@ -1226,7 +1281,7 @@ pub fn spawn_training_session(
             let (out_stream, _) = build_output_stream(
                 &out_dev,
                 preferred_buffer_frames,
-                Some(Arc::clone(&out_sync)),
+                Some((Arc::clone(&out_sync), sync_epoch)),
                 move || {
                     let (s, triggered) = synth.next_sample();
                     elapsed_clone.store(synth.current_sample, Ordering::Relaxed);
@@ -1337,7 +1392,7 @@ pub fn spawn_training_session(
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
                     .unwrap_or(0);
-                if in_cbs >= 3 && out_cbs >= 3 {
+                if in_cbs >= 5 && out_cbs >= 5 {
                     if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
                         stream_offset_resolved = Some(off);
                         diag_logged = true;
@@ -1578,6 +1633,7 @@ pub fn spawn_live_session(
                 .sample_rate()
                 .0;
 
+            let sync_epoch = Instant::now();
             let in_sync = Arc::new(Mutex::new(None));
             let out_sync = Arc::new(Mutex::new(None));
 
@@ -1588,7 +1644,7 @@ pub fn spawn_live_session(
                 &in_dev,
                 channel_index,
                 preferred_buffer_frames,
-                Some(Arc::clone(&in_sync)),
+                Some((Arc::clone(&in_sync), sync_epoch)),
                 move |mono| {
                     let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                     let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
@@ -1619,7 +1675,7 @@ pub fn spawn_live_session(
             let (out_stream, _) = build_output_stream(
                 &out_dev,
                 preferred_buffer_frames,
-                Some(Arc::clone(&out_sync)),
+                Some((Arc::clone(&out_sync), sync_epoch)),
                 move || {
                     let desired = bpm_atomic_out.load(Ordering::Relaxed);
                     if desired >= 30 && desired <= 300 {
@@ -1715,7 +1771,7 @@ pub fn spawn_live_session(
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
                     .unwrap_or(0);
-                if in_cbs >= 3 && out_cbs >= 3 {
+                if in_cbs >= 5 && out_cbs >= 5 {
                     if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
                         stream_offset_resolved = Some(off);
                         diag_logged = true;
@@ -2333,6 +2389,7 @@ pub fn spawn_tuner_calibration(
                 .sample_rate()
                 .0;
 
+            let sync_epoch = Instant::now();
             let in_sync = Arc::new(Mutex::new(None));
             let out_sync = Arc::new(Mutex::new(None));
 
@@ -2341,7 +2398,7 @@ pub fn spawn_tuner_calibration(
                 &in_dev,
                 channel_index,
                 preferred_buffer_frames,
-                Some(Arc::clone(&in_sync)),
+                Some((Arc::clone(&in_sync), sync_epoch)),
                 move |mono| {
                     let _ = rec_tx.send(mono.to_vec());
                 },
@@ -2362,7 +2419,7 @@ pub fn spawn_tuner_calibration(
             let (out_stream, _) = build_output_stream(
                 &out_dev,
                 preferred_buffer_frames,
-                Some(Arc::clone(&out_sync)),
+                Some((Arc::clone(&out_sync), sync_epoch)),
                 move || {
                     let (s, ev) = metro.next_sample();
                     if let Some(c) = ev {
@@ -2423,7 +2480,7 @@ pub fn spawn_tuner_calibration(
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.callbacks_seen))
                     .unwrap_or(0);
-                if in_cbs >= 3 && out_cbs >= 3 {
+                if in_cbs >= 5 && out_cbs >= 5 {
                     if let Some(off) = compute_stream_start_offset_ms(&in_sync, &out_sync) {
                         stream_offset_resolved = Some(off);
                         diag_logged = true;
