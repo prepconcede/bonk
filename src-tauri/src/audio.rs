@@ -150,17 +150,21 @@ pub struct LiveFeedbackPayload {
 pub fn list_audio_devices() -> Result<AudioDevicesInfo, String> {
     let host = cpal::default_host();
 
-    let default_input = host.default_input_device().and_then(|d| d.name().ok());
-    let default_output = host.default_output_device().and_then(|d| d.name().ok());
+    let default_input = host
+        .default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
+    let default_output = host
+        .default_output_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
 
     let mut inputs = Vec::new();
     if let Ok(devs) = host.input_devices() {
         for d in devs {
-            if let (Ok(name), Ok(cfg)) = (d.name(), d.default_input_config()) {
+            if let (Ok(desc), Ok(cfg)) = (d.description(), d.default_input_config()) {
                 inputs.push(InputDeviceInfo {
-                    name,
+                    name: desc.name().to_string(),
                     channels: cfg.channels(),
-                    sample_rate: cfg.sample_rate().0,
+                    sample_rate: cfg.sample_rate(),
                 });
             }
         }
@@ -169,10 +173,10 @@ pub fn list_audio_devices() -> Result<AudioDevicesInfo, String> {
     let mut outputs = Vec::new();
     if let Ok(devs) = host.output_devices() {
         for d in devs {
-            if let (Ok(name), Ok(cfg)) = (d.name(), d.default_output_config()) {
+            if let (Ok(desc), Ok(cfg)) = (d.description(), d.default_output_config()) {
                 outputs.push(OutputDeviceInfo {
-                    name,
-                    sample_rate: cfg.sample_rate().0,
+                    name: desc.name().to_string(),
+                    sample_rate: cfg.sample_rate(),
                 });
             }
         }
@@ -191,7 +195,7 @@ fn find_input_device(name: Option<&str>) -> Result<Device, String> {
     if let Some(target) = name {
         if let Ok(devs) = host.input_devices() {
             for d in devs {
-                if d.name().ok().as_deref() == Some(target) {
+                if d.description().ok().as_ref().map(|desc| desc.name()) == Some(target) {
                     return Ok(d);
                 }
             }
@@ -206,7 +210,7 @@ fn find_output_device(name: Option<&str>) -> Result<Device, String> {
     if let Some(target) = name {
         if let Ok(devs) = host.output_devices() {
             for d in devs {
-                if d.name().ok().as_deref() == Some(target) {
+                if d.description().ok().as_ref().map(|desc| desc.name()) == Some(target) {
                     return Ok(d);
                 }
             }
@@ -230,11 +234,14 @@ where
         .default_input_config()
         .map_err(|e| format!("Ошибка конфигурации входа: {e}"))?;
     let sample_format = supported.sample_format();
-    let sample_rate = supported.sample_rate().0;
+    let sample_rate = supported.sample_rate();
     let channels_u16 = supported.channels();
     let channels = channels_u16 as usize;
     let ch = channel_index.min(channels.saturating_sub(1));
-    let device_name = device.name().unwrap_or_else(|_| "Unknown Input".to_string());
+    let device_name = device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "Unknown Input".to_string());
 
     let mut config: StreamConfig = supported.into();
     let requested = preferred_buffer_frames.filter(|&f| f >= 64 && f <= 4096);
@@ -244,7 +251,7 @@ where
 
     let on_mono = Arc::new(Mutex::new(on_mono));
 
-    let try_build = |cfg: &StreamConfig, fallback: bool| -> Result<Stream, cpal::BuildStreamError> {
+    let try_build = |cfg: StreamConfig, fallback: bool| -> Result<Stream, String> {
         if let Some((ref slot, epoch)) = sync_slot {
             if let Ok(mut g) = slot.lock() {
                 *g = Some(StreamSyncState::new(
@@ -268,88 +275,90 @@ where
         match sample_format {
             SampleFormat::F32 => {
                 let mut mono = Vec::with_capacity(2048);
-                device.build_input_stream(
-                    cfg,
-                    move |data: &[f32], info: &cpal::InputCallbackInfo| {
-                        let frames = data.len() / channels.max(1);
-                        if let Some(ref slot) = cb_slot {
-                            if let Ok(mut g) = slot.lock() {
-                                if let Some(ref mut st) = *g {
-                                    st.record_input(frames, info.timestamp());
+                device
+                    .build_input_stream(
+                        cfg,
+                        move |data: &[f32], info: &cpal::InputCallbackInfo| {
+                            let frames = data.len() / channels.max(1);
+                            if let Some(ref slot) = cb_slot {
+                                if let Ok(mut g) = slot.lock() {
+                                    if let Some(ref mut st) = *g {
+                                        st.record_input(frames, info.timestamp());
+                                    }
                                 }
                             }
-                        }
-                        mono.clear();
-                        for frame in data.chunks(channels) {
-                            mono.push(frame[ch]);
-                        }
-                        if let Ok(mut f) = cb_mono.lock() {
-                            f(&mono);
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
+                            mono.clear();
+                            for frame in data.chunks(channels) {
+                                mono.push(frame[ch]);
+                            }
+                            if let Ok(mut f) = cb_mono.lock() {
+                                f(&mono);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
             }
             SampleFormat::I16 => {
                 let mut mono = Vec::with_capacity(2048);
-                device.build_input_stream(
-                    cfg,
-                    move |data: &[i16], info: &cpal::InputCallbackInfo| {
-                        let frames = data.len() / channels.max(1);
-                        if let Some(ref slot) = cb_slot {
-                            if let Ok(mut g) = slot.lock() {
-                                if let Some(ref mut st) = *g {
-                                    st.record_input(frames, info.timestamp());
+                device
+                    .build_input_stream(
+                        cfg,
+                        move |data: &[i16], info: &cpal::InputCallbackInfo| {
+                            let frames = data.len() / channels.max(1);
+                            if let Some(ref slot) = cb_slot {
+                                if let Ok(mut g) = slot.lock() {
+                                    if let Some(ref mut st) = *g {
+                                        st.record_input(frames, info.timestamp());
+                                    }
                                 }
                             }
-                        }
-                        mono.clear();
-                        for frame in data.chunks(channels) {
-                            mono.push(frame[ch].to_sample::<f32>());
-                        }
-                        if let Ok(mut f) = cb_mono.lock() {
-                            f(&mono);
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
+                            mono.clear();
+                            for frame in data.chunks(channels) {
+                                mono.push(frame[ch].to_sample::<f32>());
+                            }
+                            if let Ok(mut f) = cb_mono.lock() {
+                                f(&mono);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
             }
             SampleFormat::U16 => {
                 let mut mono = Vec::with_capacity(2048);
-                device.build_input_stream(
-                    cfg,
-                    move |data: &[u16], info: &cpal::InputCallbackInfo| {
-                        let frames = data.len() / channels.max(1);
-                        if let Some(ref slot) = cb_slot {
-                            if let Ok(mut g) = slot.lock() {
-                                if let Some(ref mut st) = *g {
-                                    st.record_input(frames, info.timestamp());
+                device
+                    .build_input_stream(
+                        cfg,
+                        move |data: &[u16], info: &cpal::InputCallbackInfo| {
+                            let frames = data.len() / channels.max(1);
+                            if let Some(ref slot) = cb_slot {
+                                if let Ok(mut g) = slot.lock() {
+                                    if let Some(ref mut st) = *g {
+                                        st.record_input(frames, info.timestamp());
+                                    }
                                 }
                             }
-                        }
-                        mono.clear();
-                        for frame in data.chunks(channels) {
-                            mono.push(frame[ch].to_sample::<f32>());
-                        }
-                        if let Ok(mut f) = cb_mono.lock() {
-                            f(&mono);
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
+                            mono.clear();
+                            for frame in data.chunks(channels) {
+                                mono.push(frame[ch].to_sample::<f32>());
+                            }
+                            if let Ok(mut f) = cb_mono.lock() {
+                                f(&mono);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
             }
-            other => Err(cpal::BuildStreamError::BackendSpecific {
-                err: cpal::BackendSpecificError {
-                    description: format!("Неподдерживаемый формат сэмплов входа: {other:?}"),
-                },
-            }),
+            other => Err(format!("Неподдерживаемый формат сэмплов входа: {other:?}")),
         }
     };
 
-    let stream = match try_build(&config, false) {
+    let stream = match try_build(config.clone(), false) {
         Ok(s) => s,
         Err(first_err) if requested.is_some() => {
             logger::log_warn(&format!(
@@ -357,7 +366,7 @@ where
                 requested, device_name
             ));
             config.buffer_size = BufferSize::Default;
-            try_build(&config, true)
+            try_build(config, true)
                 .map_err(|e| format!("Не удалось открыть аудиовход: {e}"))?
         }
         Err(e) => return Err(format!("Не удалось открыть аудиовход: {e}")),
@@ -379,10 +388,13 @@ where
         .default_output_config()
         .map_err(|e| format!("Ошибка конфигурации выхода: {e}"))?;
     let sample_format = supported.sample_format();
-    let sample_rate = supported.sample_rate().0;
+    let sample_rate = supported.sample_rate();
     let channels_u16 = supported.channels();
     let channels = channels_u16 as usize;
-    let device_name = device.name().unwrap_or_else(|_| "Unknown Output".to_string());
+    let device_name = device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "Unknown Output".to_string());
 
     let mut config: StreamConfig = supported.into();
     let requested = preferred_buffer_frames.filter(|&f| f >= 64 && f <= 4096);
@@ -392,7 +404,7 @@ where
 
     let next_mono = Arc::new(Mutex::new(next_mono));
 
-    let try_build = |cfg: &StreamConfig, fallback: bool| -> Result<Stream, cpal::BuildStreamError> {
+    let try_build = |cfg: StreamConfig, fallback: bool| -> Result<Stream, String> {
         if let Some((ref slot, epoch)) = sync_slot {
             if let Ok(mut g) = slot.lock() {
                 *g = Some(StreamSyncState::new(
@@ -414,84 +426,86 @@ where
         let cb_next = Arc::clone(&next_mono);
 
         match sample_format {
-            SampleFormat::F32 => device.build_output_stream(
-                cfg,
-                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                    let frames = data.len() / channels.max(1);
-                    if let Some(ref slot) = cb_slot {
-                        if let Ok(mut g) = slot.lock() {
-                            if let Some(ref mut st) = *g {
-                                st.record_output(frames, info.timestamp());
+            SampleFormat::F32 => device
+                .build_output_stream(
+                    cfg,
+                    move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                        let frames = data.len() / channels.max(1);
+                        if let Some(ref slot) = cb_slot {
+                            if let Ok(mut g) = slot.lock() {
+                                if let Some(ref mut st) = *g {
+                                    st.record_output(frames, info.timestamp());
+                                }
                             }
                         }
-                    }
-                    if let Ok(mut f) = cb_next.lock() {
-                        for frame in data.chunks_mut(channels) {
-                            let s = f();
-                            for out in frame.iter_mut() {
-                                *out = s;
+                        if let Ok(mut f) = cb_next.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let s = f();
+                                for out in frame.iter_mut() {
+                                    *out = s;
+                                }
                             }
                         }
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::I16 => device.build_output_stream(
-                cfg,
-                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
-                    let frames = data.len() / channels.max(1);
-                    if let Some(ref slot) = cb_slot {
-                        if let Ok(mut g) = slot.lock() {
-                            if let Some(ref mut st) = *g {
-                                st.record_output(frames, info.timestamp());
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+            SampleFormat::I16 => device
+                .build_output_stream(
+                    cfg,
+                    move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                        let frames = data.len() / channels.max(1);
+                        if let Some(ref slot) = cb_slot {
+                            if let Ok(mut g) = slot.lock() {
+                                if let Some(ref mut st) = *g {
+                                    st.record_output(frames, info.timestamp());
+                                }
                             }
                         }
-                    }
-                    if let Ok(mut f) = cb_next.lock() {
-                        for frame in data.chunks_mut(channels) {
-                            let s: i16 = f().to_sample();
-                            for out in frame.iter_mut() {
-                                *out = s;
+                        if let Ok(mut f) = cb_next.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let s: i16 = f().to_sample();
+                                for out in frame.iter_mut() {
+                                    *out = s;
+                                }
                             }
                         }
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::U16 => device.build_output_stream(
-                cfg,
-                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
-                    let frames = data.len() / channels.max(1);
-                    if let Some(ref slot) = cb_slot {
-                        if let Ok(mut g) = slot.lock() {
-                            if let Some(ref mut st) = *g {
-                                st.record_output(frames, info.timestamp());
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+            SampleFormat::U16 => device
+                .build_output_stream(
+                    cfg,
+                    move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                        let frames = data.len() / channels.max(1);
+                        if let Some(ref slot) = cb_slot {
+                            if let Ok(mut g) = slot.lock() {
+                                if let Some(ref mut st) = *g {
+                                    st.record_output(frames, info.timestamp());
+                                }
                             }
                         }
-                    }
-                    if let Ok(mut f) = cb_next.lock() {
-                        for frame in data.chunks_mut(channels) {
-                            let s: u16 = f().to_sample();
-                            for out in frame.iter_mut() {
-                                *out = s;
+                        if let Ok(mut f) = cb_next.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let s: u16 = f().to_sample();
+                                for out in frame.iter_mut() {
+                                    *out = s;
+                                }
                             }
                         }
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            other => Err(cpal::BuildStreamError::BackendSpecific {
-                err: cpal::BackendSpecificError {
-                    description: format!("Неподдерживаемый формат сэмплов выхода: {other:?}"),
-                },
-            }),
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| e.to_string()),
+            other => Err(format!("Неподдерживаемый формат сэмплов выхода: {other:?}")),
         }
     };
 
-    let stream = match try_build(&config, false) {
+    let stream = match try_build(config.clone(), false) {
         Ok(s) => s,
         Err(first_err) if requested.is_some() => {
             logger::log_warn(&format!(
@@ -499,13 +513,18 @@ where
                 requested, device_name
             ));
             config.buffer_size = BufferSize::Default;
-            try_build(&config, true)
+            try_build(config, true)
                 .map_err(|e| format!("Не удалось открыть аудиовыход: {e}"))?
         }
         Err(e) => return Err(format!("Не удалось открыть аудиовыход: {e}")),
     };
 
     Ok((stream, sample_rate))
+}
+
+fn stop_and_drop_stream(stream: Stream) {
+    let _ = stream.pause();
+    drop(stream);
 }
 
 /// Starts a lightweight background input monitor that writes peak amplitude [0..1] into `level_bits`.
@@ -539,7 +558,7 @@ pub fn spawn_input_monitor(
                 while !stop_flag.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(25));
                 }
-                drop(stream);
+                stop_and_drop_stream(stream);
                 level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
             }
             Err(e) => {
@@ -625,8 +644,7 @@ pub fn spawn_training_session(
             let out_sr = out_dev
                 .default_output_config()
                 .map_err(|e| e.to_string())?
-                .sample_rate()
-                .0;
+                .sample_rate();
 
             let sync_epoch = Instant::now();
             let in_sync = Arc::new(Mutex::new(None));
@@ -634,6 +652,8 @@ pub fn spawn_training_session(
 
             let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
             let level_clone = Arc::clone(&level_bits);
+            let in_stopped = Arc::new(AtomicBool::new(false));
+            let in_stopped_cb = Arc::clone(&in_stopped);
 
             let (in_stream, in_sr) = build_input_stream(
                 &in_dev,
@@ -641,6 +661,9 @@ pub fn spawn_training_session(
                 preferred_buffer_frames,
                 Some((Arc::clone(&in_sync), sync_epoch)),
                 move |mono| {
+                    if in_stopped_cb.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                     let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
                     level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
@@ -658,10 +681,13 @@ pub fn spawn_training_session(
             );
             let finished = Arc::new(AtomicBool::new(false));
             let fin_clone = Arc::clone(&finished);
+            let out_stopped = Arc::new(AtomicBool::new(false));
+            let out_stopped_cb = Arc::clone(&out_stopped);
             let elapsed_samples = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let elapsed_clone = Arc::clone(&elapsed_samples);
 
-            let (tick_tx, tick_rx) = mpsc::channel::<usize>();
+            let (tick_tx, tick_rx) = mpsc::channel::<Option<usize>>();
+            let tick_tx_stop = tick_tx.clone();
             let clicks_for_cb = plan.clicks.clone();
             let blocks_for_cb = plan.blocks.clone();
             let total_ms = plan.active_duration_ms;
@@ -670,7 +696,7 @@ pub fn spawn_training_session(
             let app_cb = app.clone();
 
             let tick_thread = thread::spawn(move || {
-                while let Ok(ev_idx) = tick_rx.recv() {
+                while let Ok(Some(ev_idx)) = tick_rx.recv() {
                     if let Some(ev) = clicks_for_cb.get(ev_idx) {
                         let active_bars = blocks_for_cb
                             .get(ev.block_index)
@@ -712,11 +738,14 @@ pub fn spawn_training_session(
                 preferred_buffer_frames,
                 Some((Arc::clone(&out_sync), sync_epoch)),
                 move || {
+                    if out_stopped_cb.load(Ordering::Relaxed) {
+                        return 0.0;
+                    }
                     let (s, triggered) = synth.next_sample();
                     elapsed_clone.store(synth.current_sample, Ordering::Relaxed);
 
                     if let Some(ev_idx) = triggered {
-                        let _ = tick_tx.send(ev_idx);
+                        let _ = tick_tx.send(Some(ev_idx));
                     }
 
                     if synth.is_finished() {
@@ -727,7 +756,13 @@ pub fn spawn_training_session(
             )?;
 
             in_stream.play().map_err(|e| e.to_string())?;
-            out_stream.play().map_err(|e| e.to_string())?;
+            if let Err(e) = out_stream.play() {
+                in_stopped.store(true, Ordering::Relaxed);
+                stop_and_drop_stream(in_stream);
+                let _ = tick_tx_stop.send(None);
+                let _ = tick_thread.join();
+                return Err(e.to_string());
+            }
 
             Ok((
                 in_stream,
@@ -735,8 +770,11 @@ pub fn spawn_training_session(
                 in_sr,
                 out_sr,
                 rec_rx,
+                tick_tx_stop,
                 tick_thread,
                 finished,
+                in_stopped,
+                out_stopped,
                 elapsed_samples,
                 in_sync,
                 out_sync,
@@ -749,8 +787,11 @@ pub fn spawn_training_session(
             in_sr,
             out_sr,
             rec_rx,
+            tick_tx_stop,
             tick_thread,
             finished,
+            in_stopped,
+            out_stopped,
             elapsed_samples,
             in_sync,
             out_sync,
@@ -961,12 +1002,17 @@ pub fn spawn_training_session(
             );
         }
 
-        // Stop click output first, then wait for the audio tail of the last click to arrive on input
-        drop(out_stream);
+        // Stop click output first, then wait for the audio tail of the last click to arrive on input.
+        // Explicitly pause before drop (works around cpal 0.15 macOS CoreAudio Arc cycle) and
+        // send a None sentinel to tick_thread so join() never deadlocks if CoreAudio keeps the closure alive.
+        out_stopped.store(true, Ordering::Relaxed);
+        stop_and_drop_stream(out_stream);
+        let _ = tick_tx_stop.send(None);
         let tail_ms = (effective_latency_ms.max(0.0) + 180.0).clamp(160.0, 400.0) as u64;
         thread::sleep(Duration::from_millis(tail_ms));
 
-        drop(in_stream);
+        in_stopped.store(true, Ordering::Relaxed);
+        stop_and_drop_stream(in_stream);
         level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
         while let Ok(chunk) = rec_rx.try_recv() {
@@ -1060,8 +1106,7 @@ pub fn spawn_live_session(
             let out_sr = out_dev
                 .default_output_config()
                 .map_err(|e| e.to_string())?
-                .sample_rate()
-                .0;
+                .sample_rate();
 
             let sync_epoch = Instant::now();
             let in_sync = Arc::new(Mutex::new(None));
@@ -1069,6 +1114,8 @@ pub fn spawn_live_session(
 
             let (rec_tx, rec_rx) = mpsc::channel::<Vec<f32>>();
             let level_clone = Arc::clone(&level_bits);
+            let in_stopped = Arc::new(AtomicBool::new(false));
+            let in_stopped_cb = Arc::clone(&in_stopped);
 
             let (in_stream, in_sr) = build_input_stream(
                 &in_dev,
@@ -1076,6 +1123,9 @@ pub fn spawn_live_session(
                 preferred_buffer_frames,
                 Some((Arc::clone(&in_sync), sync_epoch)),
                 move |mono| {
+                    if in_stopped_cb.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let peak = mono.iter().fold(0.0_f32, |acc, &x| acc.max(x.abs()));
                     let prev = f32::from_bits(level_clone.load(Ordering::Relaxed));
                     level_clone.store(peak.max(prev * 0.80).to_bits(), Ordering::Relaxed);
@@ -1101,12 +1151,17 @@ pub fn spawn_live_session(
 
             let (click_tx, click_rx) = mpsc::channel::<ClickEvent>();
             let bpm_atomic_out = Arc::clone(&live_bpm);
+            let out_stopped = Arc::new(AtomicBool::new(false));
+            let out_stopped_cb = Arc::clone(&out_stopped);
 
             let (out_stream, _) = build_output_stream(
                 &out_dev,
                 preferred_buffer_frames,
                 Some((Arc::clone(&out_sync), sync_epoch)),
                 move || {
+                    if out_stopped_cb.load(Ordering::Relaxed) {
+                        return 0.0;
+                    }
                     let desired = bpm_atomic_out.load(Ordering::Relaxed);
                     if desired >= 30 && desired <= 300 {
                         metro.set_pending_bpm(desired);
@@ -1120,12 +1175,16 @@ pub fn spawn_live_session(
             )?;
 
             in_stream.play().map_err(|e| e.to_string())?;
-            out_stream.play().map_err(|e| e.to_string())?;
+            if let Err(e) = out_stream.play() {
+                in_stopped.store(true, Ordering::Relaxed);
+                stop_and_drop_stream(in_stream);
+                return Err(e.to_string());
+            }
 
-            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx, in_sync, out_sync))
+            Ok((in_stream, out_stream, in_sr, out_sr, rec_rx, click_rx, in_stopped, out_stopped, in_sync, out_sync))
         })();
 
-        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx, in_sync, out_sync) = match setup {
+        let (in_stream, out_stream, in_sr, _out_sr, rec_rx, click_rx, in_stopped, out_stopped, in_sync, out_sync) = match setup {
             Ok(v) => {
                 let _ = ready_tx.send(Ok(()));
                 v
@@ -1444,7 +1503,8 @@ pub fn spawn_live_session(
         }
 
         // Stop click output first so no extra click fires while we wait for the input audio tail
-        drop(out_stream);
+        out_stopped.store(true, Ordering::Relaxed);
+        stop_and_drop_stream(out_stream);
         while let Ok(ev) = click_rx.try_recv() {
             recorded_clicks.push(ev);
         }
@@ -1452,7 +1512,8 @@ pub fn spawn_live_session(
         let tail_ms = (effective_latency_ms.max(0.0) + 180.0).clamp(160.0, 400.0) as u64;
         thread::sleep(Duration::from_millis(tail_ms));
 
-        drop(in_stream);
+        in_stopped.store(true, Ordering::Relaxed);
+        stop_and_drop_stream(in_stream);
         level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
         while let Ok(chunk) = rec_rx.try_recv() {
@@ -1564,8 +1625,7 @@ pub fn spawn_beat_snippet(
     let out_sr = out_dev
         .default_output_config()
         .map_err(|e| e.to_string())?
-        .sample_rate()
-        .0;
+        .sample_rate();
 
     let total_out_samples = ((play_duration_ms / 1000.0) * (out_sr as f64)).round() as usize;
     let in_sr = last_audio.sample_rate.max(1) as f64;
@@ -1709,7 +1769,7 @@ pub fn spawn_beat_snippet(
                 while !finished.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(20));
                 }
-                drop(stream);
+                stop_and_drop_stream(stream);
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -1735,8 +1795,7 @@ pub fn spawn_timbre_preview(
             let out_sr = dev
                 .default_output_config()
                 .map_err(|e| e.to_string())?
-                .sample_rate()
-                .0;
+                .sample_rate();
             let clicks: Vec<ClickEvent> = (0..4)
                 .map(|i| ClickEvent {
                     time_ms: 40.0 + (i as f64) * 320.0,
@@ -1775,7 +1834,7 @@ pub fn spawn_timbre_preview(
                 while !finished.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(20));
                 }
-                drop(stream);
+                stop_and_drop_stream(stream);
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
